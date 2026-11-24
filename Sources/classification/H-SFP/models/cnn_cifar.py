@@ -183,6 +183,32 @@ class LinearCloudHead(nn.Module):
         return logits
 
 
+class NormalizedLinearHead(nn.Module):
+    """Stabilized-normalized linear cloud head (cloud_head=normlinear).
+
+    x -> s * x / max(||x||_2, eps) -> W x + b: the head the MiSFP paper describes
+    (eq. 2 followed by one linear layer). s is a learnable scale initialised at
+    16, as in CloudModel; the Lipschitz constant of the loss in x is then
+    sqrt(2) * s * ||W||_2 / eps. The same normalization runs in training and at
+    inference, and log_prior supports cloud_logit_adjust like LinearCloudHead.
+    """
+
+    def __init__(self, in_dim, num_classes, eps=1e-6, init_scale=16.0):
+        super().__init__()
+        self.eps = float(eps)
+        self.feat_scale = nn.Parameter(torch.tensor(float(init_scale)))
+        self.fc = nn.Linear(in_dim, num_classes)
+        self.register_buffer("log_prior", torch.zeros(num_classes))
+
+    def forward(self, x):
+        x = x.view(x.size(0), -1)
+        x = x / x.norm(dim=1, keepdim=True).clamp_min(self.eps) * self.feat_scale
+        logits = self.fc(x)
+        if not self.training:
+            logits = logits + self.log_prior
+        return logits
+
+
 class CloudModel(nn.Module):
     def __init__(self, args):
         super(CloudModel, self).__init__()

@@ -117,14 +117,33 @@ def _run(cfg_path):
     if valid_dataset is test_dataset:
         print("[MiSFP] WARNING: validation set IS the test set (val_from_train=0); "
               "best-val checkpoint selection is test-selected. Prefer val_from_train>0.")
-    client_model, edge_model, cloud_model = get_model(config["model"], config["dataset"])
+    # Recorded in the config (and so in the config hash), unlike the bare env var.
+    if config.get("freeze_backbone"):
+        os.environ["HSFP_FREEZE_BACKBONE"] = "1"
+    client_cls, edge_cls, cloud_cls = get_model(config["model"], config["dataset"])
     split_depth = int(config.get("client_split_depth", 2) or 2)
-    if split_depth != 2:
-        client_model = client_model(split_depth=split_depth)
-        edge_model = edge_model(in_dim=client_model.SPLIT_DIMS[split_depth])
-        cloud_model = cloud_model(config)
+    residual = bool(config.get("edge_residual", False))
+    cloud_head = str(config.get("cloud_head", "mlp") or "mlp")
+    if cloud_head not in ("mlp", "linear", "normlinear"):
+        raise ValueError(f"cloud_head must be mlp|linear|normlinear, got {cloud_head!r}")
+    if (config["model"], config["dataset"]) == ("resnet50", "cifar100"):
+        # Construction order (client, edge, cloud) is unchanged, so the defaults
+        # (depth 2, non-residual edge, MLP head) build exactly the historical models.
+        client_model = client_cls(split_depth=split_depth)
+        d_ce = client_model.SPLIT_DIMS[split_depth]
+        edge_model = edge_cls(in_dim=d_ce, residual=residual)
+        d_ec = d_ce if residual else 256
+        if cloud_head == "mlp":
+            cloud_model = cloud_cls({**config, "cloud_in_dim": d_ec})
+        else:
+            from models.cnn_cifar import LinearCloudHead, NormalizedLinearHead
+            head_cls = LinearCloudHead if cloud_head == "linear" else NormalizedLinearHead
+            cloud_model = head_cls(d_ec, int(config["num_classes"]))
     else:
-        client_model, edge_model, cloud_model = client_model(), edge_model(), cloud_model(config)
+        if split_depth != 2 or residual or cloud_head != "mlp":
+            raise ValueError("client_split_depth, edge_residual and cloud_head are only wired "
+                             "for resnet50/cifar100 in the MiSFP runner")
+        client_model, edge_model, cloud_model = client_cls(), edge_cls(), cloud_cls(config)
     arch = architecture_manifest((client_model, edge_model, cloud_model))
 
     out_base = config.get("output_dir") or os.path.join("results", "misfp", "runs")
