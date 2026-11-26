@@ -27,16 +27,21 @@ class ClientModel(nn.Module):
     # Prototype dimensionality per split depth (layer2 -> 128, layer3 -> 256, layer4 -> 512).
     SPLIT_DIMS = {2: 128, 3: 256, 4: 512}
 
-    def __init__(self, freeze_backbone=False, split_depth=2):
+    def __init__(self, freeze_backbone=False, split_depth=2, pretrained_stem=False):
         super(ClientModel, self).__init__()
         if split_depth not in self.SPLIT_DIMS:
             raise ValueError(f"client_split_depth must be one of {sorted(self.SPLIT_DIMS)}")
         self.split_depth = split_depth
         resnet = models.resnet18(weights=models.ResNet18_Weights.DEFAULT)
 
-        # Modify for CIFAR input (32x32)
-        resnet.conv1 = nn.Conv2d(3, 64, kernel_size=3, stride=1, padding=1, bias=False)
-        resnet.maxpool = nn.Identity()
+        if not pretrained_stem:
+            # Modify for CIFAR input (32x32). The 3x3 conv1 is randomly initialised, so the
+            # pretrained layer1/layer2 receive inputs they were never trained on.
+            resnet.conv1 = nn.Conv2d(3, 64, kernel_size=3, stride=1, padding=1, bias=False)
+            resnet.maxpool = nn.Identity()
+        # pretrained_stem=True keeps the ImageNet conv1 (7x7/2) + maxpool, so the whole
+        # prefix up to layer2 is pretrained and consistent (offline probe: 33.4% -> 45.7%
+        # linear-probe accuracy on real features at the same 128-d split).
 
         # Client stops at layer2 (128-d) then GAP -> [B, 128, 1, 1]. This is a
         # deliberate memory/semantics trade-off: the codebase deep-copies one

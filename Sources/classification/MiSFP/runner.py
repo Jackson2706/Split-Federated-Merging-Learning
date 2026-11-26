@@ -129,7 +129,10 @@ def _run(cfg_path):
     if (config["model"], config["dataset"]) == ("resnet50", "cifar100"):
         # Construction order (client, edge, cloud) is unchanged, so the defaults
         # (depth 2, non-residual edge, MLP head) build exactly the historical models.
-        client_model = client_cls(split_depth=split_depth)
+        stem = str(config.get("client_stem", "cifar") or "cifar")
+        if stem not in ("cifar", "pretrained"):
+            raise ValueError(f"client_stem must be cifar|pretrained, got {stem!r}")
+        client_model = client_cls(split_depth=split_depth, pretrained_stem=(stem == "pretrained"))
         d_ce = client_model.SPLIT_DIMS[split_depth]
         edge_model = edge_cls(in_dim=d_ce, residual=residual)
         d_ec = d_ce if residual else 256

@@ -173,6 +173,12 @@ class MixturePacket:
     precision: str = "float32"
     # Local log only: never serialized, never counted as payload.
     meta: dict = field(default_factory=dict)
+    # Optional class-shared within-class covariance (misfp_shared_cov): a [d, d] float64
+    # population covariance of residuals pooled over all classes/components, plus the
+    # number of underlying data degrees of freedom it was estimated from. Receivers use
+    # only its correlation structure; component diagonals stay authoritative.
+    shared_cov: Optional[torch.Tensor] = None
+    shared_dof: float = 0.0
 
     def __post_init__(self):
         if self.precision not in PRECISIONS:
@@ -185,8 +191,11 @@ class MixturePacket:
                     f"class {c}: dim {cm.d} != packet space dim {self.space.dim}")
 
     def header_dict(self):
-        return {"space": self.space.to_dict(), "source": self.source,
-                "round": int(self.round_idx), "precision": self.precision}
+        h = {"space": self.space.to_dict(), "source": self.source,
+             "round": int(self.round_idx), "precision": self.precision}
+        if self.shared_cov is not None:
+            h["shared_cov"] = True
+        return h
 
     def header_bytes(self) -> bytes:
         return json.dumps(self.header_dict(), sort_keys=True, separators=(",", ":")).encode()
@@ -199,12 +208,19 @@ def component_nbytes(dim: int, precision: str) -> int:
     return COMPONENT_SCALAR_BYTES + 2 * dim * _PREC_BYTES[precision]
 
 
+def shared_cov_nbytes(dim: int, precision: str) -> int:
+    """float64 dof + upper triangle (incl. diagonal) of the symmetric covariance."""
+    return 8 + (dim * (dim + 1) // 2) * _PREC_BYTES[precision]
+
+
 def packet_nbytes(packet: MixturePacket) -> int:
     """Exact serialized size; equals ``len(serialize_packet(packet))`` (tested)."""
     n = len(MAGIC) + 4 + len(packet.header_bytes())
     per_comp = component_nbytes(packet.space.dim, packet.precision)
     for cm in packet.classes.values():
         n += CLASS_OVERHEAD_BYTES + cm.R * per_comp
+    if packet.shared_cov is not None:
+        n += shared_cov_nbytes(packet.space.dim, packet.precision)
     return n
 
 
@@ -224,6 +240,14 @@ def serialize_packet(packet: MixturePacket) -> bytes:
                     f"class {c} component {r} is not representable in {packet.precision}")
             out.append(mean.tobytes())
             out.append(var.tobytes())
+    if packet.shared_cov is not None:
+        d = packet.space.dim
+        iu = torch.triu_indices(d, d)
+        tri = packet.shared_cov[iu[0], iu[1]].numpy().astype(dt)
+        if not np.isfinite(tri).all():
+            raise OverflowError(f"shared covariance is not representable in {packet.precision}")
+        out.append(struct.pack("<d", float(packet.shared_dof)))
+        out.append(tri.tobytes())
     return b"".join(out)
 
 
@@ -240,7 +264,9 @@ def deserialize_packet(blob: bytes) -> MixturePacket:
     d = space.dim
     vb = d * _PREC_BYTES[prec]
     classes = {}
-    while off < len(blob):
+    has_shared = bool(header.get("shared_cov"))
+    end = len(blob) - (shared_cov_nbytes(d, prec) if has_shared else 0)
+    while off < end:
         c, R = struct.unpack_from("<ii", blob, off)
         off += 8
         ids, counts, means, vars_ = [], [], [], []
@@ -257,7 +283,18 @@ def deserialize_packet(blob: bytes) -> MixturePacket:
                                   torch.from_numpy(np.stack(means)),
                                   torch.from_numpy(np.stack(vars_)),
                                   torch.tensor(ids, dtype=torch.int64))
-    return MixturePacket(space, header["source"], header["round"], classes, prec)
+    shared, dof = None, 0.0
+    if has_shared:
+        (dof,) = struct.unpack_from("<d", blob, off)
+        off += 8
+        n_tri = d * (d + 1) // 2
+        tri = torch.from_numpy(np.frombuffer(blob, dtype=dt, count=n_tri, offset=off).astype(np.float64))
+        iu = torch.triu_indices(d, d)
+        shared = torch.zeros(d, d, dtype=torch.float64)
+        shared[iu[0], iu[1]] = tri
+        shared = shared + shared.T - torch.diag(shared.diag())
+    return MixturePacket(space, header["source"], header["round"], classes, prec,
+                         shared_cov=shared, shared_dof=float(dof))
 
 
 def transmit(packet: MixturePacket) -> tuple:
@@ -327,3 +364,17 @@ def pool_packets(packets) -> Dict[int, ClassMixture]:
         for c, cm in p.classes.items():
             by_class.setdefault(int(c), []).append(cm)
     return {c: concat_mixtures(v) for c, v in sorted(by_class.items())}
+
+
+def pool_shared(packets):
+    """Dof-weighted pool of the shared covariances of packets that carry one.
+
+    Returns (cov [d, d] float64, dof) or (None, 0.0) when no packet carries one."""
+    acc, dof = None, 0.0
+    for p in packets:
+        if p is None or p.shared_cov is None or p.shared_dof <= 0:
+            continue
+        s = p.shared_cov * p.shared_dof
+        acc = s if acc is None else acc + s
+        dof += p.shared_dof
+    return (acc / dof, dof) if acc is not None else (None, 0.0)

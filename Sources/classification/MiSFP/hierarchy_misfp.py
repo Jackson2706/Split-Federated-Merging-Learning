@@ -34,9 +34,10 @@ from hierarchy import (HierarchicalFL, average_state_dicts, build_edge_ssl_trans
                        get_model_size_MB, supervised_contrastive_loss)
 from misfp import (ClassMixture, FeatureSpace, FitConfig, MixturePacket, MixtureTransport,
                    between_source_dispersion, collapse_baseline_average, component_nbytes,
-                   compress_classes, fit_class_mixture, make_generator, mixture_log_prob,
-                   packet_nbytes, pool_packets, sample_component, synthesize, transmit)
-from misfp.packets import CLASS_OVERHEAD_BYTES
+                   compress_classes, corr_cholesky, fit_class_mixture, make_generator,
+                   mixture_log_prob, packet_nbytes, pool_packets, pool_shared, sample_component,
+                   synthesize, transmit)
+from misfp.packets import CLASS_OVERHEAD_BYTES, shared_cov_nbytes
 
 MB = 1024.0 ** 2
 
@@ -101,6 +102,8 @@ class MiSFPHierarchicalFL(HierarchicalFL):
             nll_abs_var_floor=float(misfp_cfg["misfp_nll_abs_var_floor"]),
         )
         self.var_floor = float(misfp_cfg["misfp_sample_var_floor"])
+        self.shared_cov_on = bool(misfp_cfg.get("misfp_shared_cov", False))
+        self.corr_shrink = float(misfp_cfg.get("misfp_corr_shrink", 0.1))
         self.precision = misfp_cfg["misfp_precision"]
         self.log_path = misfp_log_path
         self.totals = {
@@ -155,8 +158,10 @@ class MiSFPHierarchicalFL(HierarchicalFL):
         per = component_nbytes(dim, packet.precision)
         hlen = len(packet.header_bytes())
 
+        extra = shared_cov_nbytes(dim, packet.precision) if packet.shared_cov is not None else 0
+
         def nbytes(classes):
-            return 8 + hlen + sum(CLASS_OVERHEAD_BYTES + cm.R * per for cm in classes.values())
+            return 8 + hlen + extra + sum(CLASS_OVERHEAD_BYTES + cm.R * per for cm in classes.values())
 
         budget = self._budget_bytes(budget_spec, packet.classes, hlen, dim)
         classes, rep = compress_classes(packet.classes, cap, budget, nbytes, per)
@@ -168,7 +173,8 @@ class MiSFPHierarchicalFL(HierarchicalFL):
                 raise RuntimeError(msg)
             print(msg)
         packet = MixturePacket(packet.space, packet.source, packet.round_idx, classes,
-                               packet.precision, packet.meta)
+                               packet.precision, packet.meta, shared_cov=packet.shared_cov,
+                               shared_dof=packet.shared_dof)
         return packet, rep.summary(classes)
 
     def _send(self, packet, route):
@@ -247,8 +253,19 @@ class MiSFPHierarchicalFL(HierarchicalFL):
             return None, {}
 
         t0 = time.perf_counter()
+        shared, dof = None, 0.0
+        if self.shared_cov_on:
+            # Residuals about each class's local mean, pooled over classes: a d x d estimate
+            # that, unlike a per-class covariance, is estimable from ~2 samples per class.
+            res = [Xf[y == c] - Xf[y == c].mean(0) for c in classes if int((y == c).sum()) > 1]
+            if res:
+                Rm = torch.cat(res)
+                dof = float(Rm.shape[0] - len(res))
+                if dof > 0:
+                    shared = (Rm.T @ Rm) / dof
         packet = MixturePacket(self._space("client_to_edge", Xf.shape[1], shape),
-                               f"client_{int(cid)}", self._current_round, classes, self.precision)
+                               f"client_{int(cid)}", self._current_round, classes, self.precision,
+                               shared_cov=shared, shared_dof=dof if shared is not None else 0.0)
         packet, rep = self._compress_packet(packet, None, self.mcfg["_client_budget"])
         rep["client"] = int(cid)
         self._round["client_compress"].append(rep)
@@ -330,9 +347,14 @@ class MiSFPHierarchicalFL(HierarchicalFL):
 
         # 2. synthesize training inputs (balanced class prior, within-class pi)
         t0 = time.perf_counter()
+        chol_in, dof_in = None, 0.0
+        if self.shared_cov_on:
+            cov_in, dof_in = pool_shared(packets)
+            if cov_in is not None:
+                chol_in = corr_cholesky(cov_in, dof_in, self.corr_shrink)
         gen = make_generator(self.seed, "edge_train", self._current_round, int(eid))
         feats, labels, _ = synthesize(pooled, syn_samples_per_class, gen, self.var_floor,
-                                      space_in.feature_shape)
+                                      space_in.feature_shape, corr_chol=chol_in)
         self.totals["time_edge_synthesis_s"] += time.perf_counter() - t0
         self.totals["synthetic_samples_edge"] += int(feats.shape[0])
         print(f"Edge {eid}: generated {feats.shape[0]} L1 samples from "
@@ -349,10 +371,11 @@ class MiSFPHierarchicalFL(HierarchicalFL):
         mode = self.mcfg["misfp_boundary_mode"]
         gen_b = make_generator(self.seed, "edge_boundary", self._current_round, int(eid))
         refits = []
+        scat_out, scat_n = None, 0.0   # output-space within-component residual scatter
         for c, cm in sorted(pooled.items()):
             if mode == "propagate":
                 m = int(self.mcfg["misfp_boundary_samples_per_component"])
-                Xin = torch.cat([sample_component(cm, r, m, gen_b, self.var_floor)
+                Xin = torch.cat([sample_component(cm, r, m, gen_b, self.var_floor, chol_in)
                                  for r in range(cm.R)])
                 Z = self._edge_forward(model, Xin, space_in.feature_shape)
                 self.totals["boundary_mc_samples"] += int(Z.shape[0])
@@ -360,11 +383,21 @@ class MiSFPHierarchicalFL(HierarchicalFL):
                 mu = Z.mean(1)
                 var = ((Z - mu[:, None, :]) ** 2).mean(1)
                 out_classes[c] = ClassMixture(c, cm.counts.clone(), mu, var)
+                if self.shared_cov_on:
+                    dev_z = (Z - mu[:, None, :]).reshape(-1, Z.shape[-1])
+                    sc = dev_z.T @ dev_z
+                    scat_out = sc if scat_out is None else scat_out + sc
+                    scat_n += float(dev_z.shape[0] - cm.R)
             else:  # refit: plain draws from the target mixture, k-means in output space
                 M = int(self.mcfg["misfp_boundary_samples_per_class"])
                 from misfp import sample_mixture
-                Xin, _ = sample_mixture(cm, M, gen_b, self.var_floor)
+                Xin, _ = sample_mixture(cm, M, gen_b, self.var_floor, chol_in)
                 Z = self._edge_forward(model, Xin, space_in.feature_shape)
+                if self.shared_cov_on:
+                    dev_z = Z - Z.mean(0)
+                    sc = dev_z.T @ dev_z
+                    scat_out = sc if scat_out is None else scat_out + sc
+                    scat_n += float(dev_z.shape[0] - 1)
                 self.totals["boundary_mc_samples"] += int(Z.shape[0])
                 g = make_generator(self.seed, "edge_refit", self._current_round, int(eid), c)
                 fit, info = fit_class_mixture(Z, c, self.refit_cfg, g)
@@ -381,8 +414,14 @@ class MiSFPHierarchicalFL(HierarchicalFL):
 
         # 5. compress to the edge->cloud cap / budget and transmit
         t0 = time.perf_counter()
+        shared_out, dof_out = None, 0.0
+        if self.shared_cov_on and scat_out is not None and scat_n > 0:
+            shared_out = scat_out / scat_n
+            # Underlying data support, never the MC draw count, sets the shrinkage strength.
+            dof_out = dof_in if dof_in > 0 else scat_n
         packet = MixturePacket(self._space("edge_to_cloud", out_dim, (out_dim,)), f"edge_{int(eid)}",
-                               self._current_round, out_classes, self.precision)
+                               self._current_round, out_classes, self.precision,
+                               shared_cov=shared_out, shared_dof=dof_out)
         packet, rep_out = self._compress_packet(packet, self.mcfg["misfp_edge_out_cap"],
                                                 self.mcfg["_edge_budget"])
         log["output"] = rep_out
@@ -406,9 +445,14 @@ class MiSFPHierarchicalFL(HierarchicalFL):
         pooled, rep = compress_classes(pooled, self.mcfg["misfp_cloud_pool_cap"])
         self.totals["time_cloud_merge_s"] += time.perf_counter() - t0
         t0 = time.perf_counter()
+        chol_out = None
+        if self.shared_cov_on:
+            cov_out, dof_out = pool_shared(packets)
+            if cov_out is not None:
+                chol_out = corr_cholesky(cov_out, dof_out, self.corr_shrink)
         gen = make_generator(self.seed, "cloud_train", self._current_round, int(cloud_id))
         feats, labels, _ = synthesize(pooled, syn_samples_per_class, gen, self.var_floor,
-                                      packets[0].space.feature_shape)
+                                      packets[0].space.feature_shape, corr_chol=chol_out)
         self.totals["time_cloud_synthesis_s"] += time.perf_counter() - t0
         self.totals["synthetic_samples_cloud"] += int(feats.shape[0])
         self._round["cloud"] = rep.summary(pooled)

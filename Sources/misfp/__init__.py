@@ -11,8 +11,9 @@ from .merge import (CompressionReport, collapse_baseline_average, compress_class
                     merge_pair, pool_two, w2_squared)
 from .packets import (ClassMixture, FeatureSpace, FeatureSpaceMismatch, MixturePacket,
                       MixtureTransport, component_nbytes, deserialize_packet, packet_nbytes,
-                      pool_packets, serialize_packet, transmit)
-from .sampling import derive_seed, make_generator, sample_component, sample_mixture, synthesize
+                      pool_packets, pool_shared, serialize_packet, transmit)
+from .sampling import (corr_cholesky, derive_seed, make_generator, sample_component, sample_mixture,
+                       synthesize)
 
 __all__ = [
     "between_source_dispersion", "MISFP_DEFAULTS", "VARIANT_LABELS", "VARIANT_PRESETS",
@@ -22,5 +23,5 @@ __all__ = [
     "FeatureSpace", "FeatureSpaceMismatch", "MixturePacket", "MixtureTransport",
     "component_nbytes", "deserialize_packet", "packet_nbytes", "pool_packets",
     "serialize_packet", "transmit", "derive_seed", "make_generator", "sample_component",
-    "sample_mixture", "synthesize",
+    "sample_mixture", "synthesize", "pool_shared", "corr_cholesky",
 ]
