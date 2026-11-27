@@ -132,7 +132,11 @@ def _run(cfg_path):
         stem = str(config.get("client_stem", "cifar") or "cifar")
         if stem not in ("cifar", "pretrained"):
             raise ValueError(f"client_stem must be cifar|pretrained, got {stem!r}")
-        client_model = client_cls(split_depth=split_depth, pretrained_stem=(stem == "pretrained"))
+        client_frozen = bool(config.get("client_frozen", False))
+        if client_frozen and not config.get("client_sync"):
+            raise ValueError("client_frozen=true requires client_sync=true (one shared public encoder, no per-client copies)")
+        client_model = client_cls(split_depth=split_depth, pretrained_stem=(stem == "pretrained"),
+                                  frozen=client_frozen)
         d_ce = client_model.SPLIT_DIMS[split_depth]
         edge_model = edge_cls(in_dim=d_ce, residual=residual)
         d_ec = d_ce if residual else 256

@@ -27,8 +27,9 @@ class ClientModel(nn.Module):
     # Prototype dimensionality per split depth (layer2 -> 128, layer3 -> 256, layer4 -> 512).
     SPLIT_DIMS = {2: 128, 3: 256, 4: 512}
 
-    def __init__(self, freeze_backbone=False, split_depth=2, pretrained_stem=False):
+    def __init__(self, freeze_backbone=False, split_depth=2, pretrained_stem=False, frozen=False):
         super(ClientModel, self).__init__()
+        self._frozen_all = bool(frozen)
         if split_depth not in self.SPLIT_DIMS:
             raise ValueError(f"client_split_depth must be one of {sorted(self.SPLIT_DIMS)}")
         self.split_depth = split_depth
@@ -62,7 +63,7 @@ class ClientModel(nn.Module):
             *([resnet.layer4] if split_depth >= 4 else []),
             resnet.avgpool,  # -> [B, SPLIT_DIMS[split_depth], 1, 1]
         )
-        set_requires_grad(self.part, freeze=freeze_backbone)
+        set_requires_grad(self.part, freeze=freeze_backbone or self._frozen_all)
 
         # T1 experiment (env-toggled): protect the *pretrained* semantic blocks
         # from degenerate SupCon. With 200 users there are ~2.5 samples/class per
@@ -87,6 +88,9 @@ class ClientModel(nn.Module):
         set to train() during SSL (otherwise BN would recompute stats on the
         degenerate per-client batches)."""
         super().train(mode)
+        if getattr(self, "_frozen_all", False):
+            # fully frozen client: never update BN statistics either
+            super().train(False)
         if getattr(self, "_freeze_pretrained", False):
             # part indices 4 and 5 are layer1 and layer2
             self.part[4].eval()

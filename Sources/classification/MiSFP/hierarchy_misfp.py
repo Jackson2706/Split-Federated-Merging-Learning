@@ -103,6 +103,7 @@ class MiSFPHierarchicalFL(HierarchicalFL):
         )
         self.var_floor = float(misfp_cfg["misfp_sample_var_floor"])
         self.merge_rule = str(misfp_cfg.get("misfp_merge_rule", "moment"))
+        self.client_frozen = bool(self.args.get("client_frozen", False))
         self.shared_cov_on = bool(misfp_cfg.get("misfp_shared_cov", False))
         self.corr_shrink = float(misfp_cfg.get("misfp_corr_shrink", 0.1))
         self.precision = misfp_cfg["misfp_precision"]
@@ -223,11 +224,15 @@ class MiSFPHierarchicalFL(HierarchicalFL):
         snapshot = None
         if self.mcfg["misfp_extraction"] == "shared_snapshot":
             snapshot = self._round_snapshot()  # built before any client trains this round
-        # Inherited H-SFP local training (+ its own extraction, which is discarded;
-        # it keeps the global RNG stream identical to H-SFP's client phase).
-        _baseline_packet, _ = super()._client_ssl_extraction_phase(cid, loader, ssl_epochs)
-        model = snapshot if snapshot is not None else (
-            self._work_client if getattr(self, "client_sync", False) else self.structure[-1][cid])
+        if self.client_frozen:
+            # Public pretrained encoder: no local training and no model transfer (nothing to sync).
+            model = self._work_client.to(self.device).eval()
+        else:
+            # Inherited H-SFP local training (+ its own extraction, which is discarded;
+            # it keeps the global RNG stream identical to H-SFP's client phase).
+            _baseline_packet, _ = super()._client_ssl_extraction_phase(cid, loader, ssl_epochs)
+            model = snapshot if snapshot is not None else (
+                self._work_client if getattr(self, "client_sync", False) else self.structure[-1][cid])
         if snapshot is not None:
             mb = get_model_size_MB(snapshot.state_dict())
             add_communication(self.comm_tracker, "edge_to_client_MB", mb=mb)
