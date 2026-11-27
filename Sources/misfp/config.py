@@ -58,6 +58,7 @@ MISFP_DEFAULTS: Dict[str, Any] = {
     "misfp_edge_budget": None,  # same grammar, edge->cloud packet
     "misfp_on_infeasible": "warn",  # warn | raise
     # --- synthesis ---
+    "misfp_merge_rule": "moment",  # moment (exact moment pooling) | barycenter (W2 barycentre merge)
     "misfp_shared_cov": False,  # send/pool a class-shared within-class covariance; sample correlated
     "misfp_corr_shrink": 0.1,  # minimum shrinkage of the shared correlation toward identity
     # --- representation compatibility ---
@@ -148,6 +149,8 @@ def get_misfp_config(config: Dict[str, Any], ehsfp_cfg: Dict[str, Any] = None) -
         raise ValueError("misfp_precision must be float32|float16")
     if cfg["misfp_extraction"] not in ("local", "shared_snapshot"):
         raise ValueError("misfp_extraction must be local|shared_snapshot")
+    if cfg["misfp_merge_rule"] not in ("moment", "barycenter"):
+        raise ValueError("misfp_merge_rule must be moment|barycenter")
     cfg["misfp_shared_cov"] = bool(cfg["misfp_shared_cov"])
     if not 0.0 <= float(cfg["misfp_corr_shrink"]) <= 1.0:
         raise ValueError("misfp_corr_shrink must be in [0, 1]")

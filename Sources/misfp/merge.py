@@ -66,9 +66,25 @@ def best_pair(cm: ClassMixture):
     return best
 
 
-def merge_pair(cm: ClassMixture, i: int, j: int) -> ClassMixture:
-    n, mu, v = pool_two(cm.counts[i], cm.means[i], cm.variances[i],
-                        cm.counts[j], cm.means[j], cm.variances[j])
+def barycenter_two(n_a, mu_a, v_a, n_b, mu_b, v_b):
+    """Count-weighted 2-Wasserstein barycentre of two diagonal Gaussians.
+
+    mean = weighted mean of means, std = weighted mean of stds. Unlike moment pooling it does
+    NOT preserve the second moment: the spread between the two means is dropped."""
+    n = n_a + n_b
+    w = n_a / n
+    mu = w * mu_a + (1 - w) * mu_b
+    sd = w * v_a.sqrt() + (1 - w) * v_b.sqrt()
+    return n, mu, sd ** 2
+
+
+MERGE_RULES = ("moment", "barycenter")
+
+
+def merge_pair(cm: ClassMixture, i: int, j: int, rule: str = "moment") -> ClassMixture:
+    fn = pool_two if rule == "moment" else barycenter_two
+    n, mu, v = fn(cm.counts[i], cm.means[i], cm.variances[i],
+                  cm.counts[j], cm.means[j], cm.variances[j])
     keep = [r for r in range(cm.R) if r not in (i, j)]
     k = torch.tensor(keep, dtype=torch.long)
     out = ClassMixture(cm.class_id,
@@ -122,7 +138,7 @@ class CompressionReport:
 
 
 def greedy_merge_to_cap(cm: ClassMixture, cap: Optional[int], events=None,
-                        component_bytes: int = 0) -> ClassMixture:
+                        component_bytes: int = 0, rule: str = "moment") -> ClassMixture:
     cm = cm.canonical()
     if cap is None:
         return cm
@@ -133,7 +149,7 @@ def greedy_merge_to_cap(cm: ClassMixture, cap: Optional[int], events=None,
         if events is not None:
             events.append(MergeEvent(cm.class_id, cost, float(cm.counts[i]),
                                      float(cm.counts[j]), component_bytes))
-        cm = merge_pair(cm, i, j)
+        cm = merge_pair(cm, i, j, rule)
     return cm
 
 
@@ -143,6 +159,7 @@ def compress_classes(
     budget_bytes: Optional[int] = None,
     nbytes_fn: Optional[Callable[[Dict[int, ClassMixture]], int]] = None,
     component_bytes: int = 0,
+    merge_rule: str = "moment",
 ):
     """Enforce a per-class component cap, then a total serialized-byte budget.
 
@@ -157,7 +174,7 @@ def compress_classes(
     report.components_before = sum(cm.R for cm in classes.values())
     if nbytes_fn is not None:
         report.bytes_before = nbytes_fn(classes)
-    out = {c: greedy_merge_to_cap(cm, per_class_cap, report.events, component_bytes)
+    out = {c: greedy_merge_to_cap(cm, per_class_cap, report.events, component_bytes, merge_rule)
            for c, cm in sorted(classes.items())}
     if budget_bytes is not None:
         if nbytes_fn is None or component_bytes <= 0:
@@ -179,7 +196,7 @@ def compress_classes(
             cm = out[c]
             report.events.append(MergeEvent(c, cand[c][0], float(cm.counts[i]),
                                             float(cm.counts[j]), component_bytes))
-            out[c] = merge_pair(cm, i, j)
+            out[c] = merge_pair(cm, i, j, merge_rule)
             cand[c] = best_pair(out[c])
     report.components_after = sum(cm.R for cm in out.values())
     if nbytes_fn is not None:

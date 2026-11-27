@@ -74,3 +74,17 @@ def test_synthesize_accepts_chol():
     chol = corr_cholesky(C, 40.0, 0.1)
     X, y, _ = synthesize(p.classes, 7, make_generator("c"), 1e-12, (6, 1, 1), corr_chol=chol)
     assert X.shape == (14, 6, 1, 1) and y.shape == (14,)
+
+
+def test_barycenter_merge_rule():
+    from misfp.merge import barycenter_two, greedy_merge_to_cap, pool_two
+    a = (torch.tensor(3.0), torch.tensor([0.0, 0.0], dtype=torch.float64), torch.tensor([1.0, 4.0], dtype=torch.float64))
+    b = (torch.tensor(1.0), torch.tensor([4.0, 0.0], dtype=torch.float64), torch.tensor([9.0, 4.0], dtype=torch.float64))
+    n, mu, v = barycenter_two(*a, *b)
+    assert float(n) == 4.0 and torch.allclose(mu, torch.tensor([1.0, 0.0], dtype=torch.float64))
+    assert torch.allclose(v, torch.tensor([(0.75 * 1 + 0.25 * 3) ** 2, 4.0], dtype=torch.float64))  # std averaged, not variance
+    # moment pooling keeps the between-mean spread; the barycentre drops it
+    assert pool_two(*a, *b)[2][0] > v[0]
+    cm = ClassMixture(0, [3.0, 1.0, 2.0], torch.randn(3, 2, dtype=torch.float64), torch.rand(3, 2, dtype=torch.float64) + 0.1)
+    assert greedy_merge_to_cap(cm, 1, rule="barycenter").R == 1
+    assert torch.equal(greedy_merge_to_cap(cm, 2).means, greedy_merge_to_cap(cm, 2, rule="moment").means)

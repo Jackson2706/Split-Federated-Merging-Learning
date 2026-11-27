@@ -102,6 +102,7 @@ class MiSFPHierarchicalFL(HierarchicalFL):
             nll_abs_var_floor=float(misfp_cfg["misfp_nll_abs_var_floor"]),
         )
         self.var_floor = float(misfp_cfg["misfp_sample_var_floor"])
+        self.merge_rule = str(misfp_cfg.get("misfp_merge_rule", "moment"))
         self.shared_cov_on = bool(misfp_cfg.get("misfp_shared_cov", False))
         self.corr_shrink = float(misfp_cfg.get("misfp_corr_shrink", 0.1))
         self.precision = misfp_cfg["misfp_precision"]
@@ -164,7 +165,8 @@ class MiSFPHierarchicalFL(HierarchicalFL):
             return 8 + hlen + extra + sum(CLASS_OVERHEAD_BYTES + cm.R * per for cm in classes.values())
 
         budget = self._budget_bytes(budget_spec, packet.classes, hlen, dim)
-        classes, rep = compress_classes(packet.classes, cap, budget, nbytes, per)
+        classes, rep = compress_classes(packet.classes, cap, budget, nbytes, per,
+                                        merge_rule=self.merge_rule)
         if rep.status == "infeasible":
             self.totals["infeasible_budget_events"] += 1
             msg = (f"[MiSFP] infeasible budget for {packet.source}: need {rep.bytes_after} B "
@@ -340,7 +342,7 @@ class MiSFPHierarchicalFL(HierarchicalFL):
         cap = self.mcfg["misfp_edge_pool_cap"]
         safety = self.mcfg["misfp_edge_pool_safety_cap"]
         cap = safety if cap is None else min(int(cap), int(safety))
-        pooled, rep_in = compress_classes(pooled, cap)
+        pooled, rep_in = compress_classes(pooled, cap, merge_rule=self.merge_rule)
         log["input"] = rep_in.summary(pooled)
         self.totals["time_edge_merge_s"] += time.perf_counter() - t0
         space_in = packets[0].space
@@ -442,7 +444,8 @@ class MiSFPHierarchicalFL(HierarchicalFL):
             return 0.0
         t0 = time.perf_counter()
         pooled = pool_packets(packets)
-        pooled, rep = compress_classes(pooled, self.mcfg["misfp_cloud_pool_cap"])
+        pooled, rep = compress_classes(pooled, self.mcfg["misfp_cloud_pool_cap"],
+                                       merge_rule=self.merge_rule)
         self.totals["time_cloud_merge_s"] += time.perf_counter() - t0
         t0 = time.perf_counter()
         chol_out = None
