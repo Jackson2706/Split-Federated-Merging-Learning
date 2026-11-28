@@ -40,7 +40,7 @@ KEY_MAP = {"alpha": "--alpha", "tau": "--max-delay", "p_train": "--p-train",
            "drift_comp": "--drift-comp", "dc_window": "--dc-window",
            "dc_src_bonus": "--dc-src-bonus", "dc_min_weight": "--dc-min-weight",
            "alpha_mode": "--alpha-mode", "alpha_min": "--alpha-min",
-           "accum": "--accum-gamma"}
+           "accum": "--accum-gamma", "synthesis": "--set synthesis="}
 OUT_ROOT = "results"
 # -------------------------------------------------------------------------------
 
@@ -55,7 +55,8 @@ def build_cmd(r, out_root=OUT_ROOT, template=None, python=None):
         k, v = kv.split("=", 1)
         if k not in KEY_MAP:
             raise KeyError(f"{r['run_id']}: override key '{k}' has no CLI flag in KEY_MAP")
-        ov.append(f"{KEY_MAP[k]} {v}")
+        flag = KEY_MAP[k]
+        ov.append(f"{flag}{v}" if flag.endswith("=") else f"{flag} {v}")  # "--set key=" takes the value inline
     out = os.path.join(out_root, r["run_id"])
     rounds = (r.get("rounds") or "").strip() or ROUNDS.get(r["dataset"], 200)
     fields = {**r, "out": out, "overrides": " ".join(ov), "python": python or shlex.quote(sys.executable),
