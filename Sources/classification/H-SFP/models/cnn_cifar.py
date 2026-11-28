@@ -1,3 +1,4 @@
+import math
 import os
 import torch
 import torch.nn as nn
@@ -9,6 +10,25 @@ from ehsfp.prototype_space import CosineClassifier, validate_prototype_space, CO
 def set_requires_grad(module, freeze=False):
     for param in module.parameters():
         param.requires_grad = not freeze
+
+
+class ClientAdapter(nn.Module):
+    """Residual bottleneck adapter on the pooled client feature (Path A).
+
+        a(z) = z + B . GELU(A . LayerNorm(z)),   A: r x d,  B: d x r,  B initialised to 0
+
+    With B = 0 the adapter is exactly the identity, so a freshly created adapter reproduces the
+    frozen pipeline bit for bit. No biases (A and B are bias-free); LayerNorm has its affine pair."""
+
+    def __init__(self, dim, rank):
+        super().__init__()
+        self.ln = nn.LayerNorm(dim)
+        self.A = nn.Linear(dim, rank, bias=False)
+        self.B = nn.Linear(rank, dim, bias=False)
+        nn.init.zeros_(self.B.weight)
+
+    def forward(self, z):
+        return z + self.B(F.gelu(self.A(self.ln(z))))
 
 
 class ClientModel(nn.Module):
@@ -27,7 +47,8 @@ class ClientModel(nn.Module):
     # Prototype dimensionality per split depth (layer2 -> 128, layer3 -> 256, layer4 -> 512).
     SPLIT_DIMS = {2: 128, 3: 256, 4: 512}
 
-    def __init__(self, freeze_backbone=False, split_depth=2, pretrained_stem=False, frozen=False):
+    def __init__(self, freeze_backbone=False, split_depth=2, pretrained_stem=False, frozen=False,
+                 adapter_rank=0):
         super(ClientModel, self).__init__()
         self._frozen_all = bool(frozen)
         if split_depth not in self.SPLIT_DIMS:
@@ -65,6 +86,18 @@ class ClientModel(nn.Module):
         )
         set_requires_grad(self.part, freeze=freeze_backbone or self._frozen_all)
 
+        # Optional trainable adapter on the pooled feature. Built under a forked RNG so that creating it
+        # never shifts the global random stream (flags off / lr=0 must reproduce the frozen run exactly).
+        self.adapter = None
+        if int(adapter_rank) > 0:
+            dim = self.SPLIT_DIMS[split_depth]
+            cpu_state = torch.get_rng_state()           # nn.Linear's constructor draws from the global CPU RNG
+            self.adapter = ClientAdapter(dim, int(adapter_rank))
+            torch.set_rng_state(cpu_state)              # restore it; the CUDA generator is never touched
+            g = torch.Generator().manual_seed(0)        # adapter init from its own generator, same bound as nn.Linear
+            bound = 1.0 / math.sqrt(dim)
+            self.adapter.A.weight.data.uniform_(-bound, bound, generator=g)
+
         # T1 experiment (env-toggled): protect the *pretrained* semantic blocks
         # from degenerate SupCon. With 200 users there are ~2.5 samples/class per
         # client, so most SupCon batches have no positive pairs -> the contrastive
@@ -98,7 +131,10 @@ class ClientModel(nn.Module):
         return self
 
     def forward(self, x):
-        return self.part(x)  # [B, 128, 1, 1]
+        z = self.part(x)  # [B, d, 1, 1]
+        if self.adapter is not None:
+            z = self.adapter(z.flatten(1)).view(z.shape)
+        return z
 
 
 class EdgeModel(nn.Module):

@@ -135,8 +135,16 @@ def _run(cfg_path):
         client_frozen = bool(config.get("client_frozen", False))
         if client_frozen and not config.get("client_sync"):
             raise ValueError("client_frozen=true requires client_sync=true (one shared public encoder, no per-client copies)")
+        adapter_rank = int(config.get("client_adapter_rank", 0) or 0)
+        if adapter_rank > 0:
+            if not (client_frozen and config.get("client_sync")):
+                raise ValueError("client_adapter_rank>0 requires client_frozen=true and client_sync=true")
+            if str(config.get("client_adapter_loss", "anchor")) not in ("anchor", "supcon"):
+                raise ValueError("client_adapter_loss must be anchor|supcon")
+            if int(config.get("input_size", 32)) != int(config.get("image_size", 32)):
+                raise ValueError("client_adapter_rank>0 needs input_size == image_size (client augmentation size)")
         client_model = client_cls(split_depth=split_depth, pretrained_stem=(stem == "pretrained"),
-                                  frozen=client_frozen)
+                                  frozen=client_frozen, adapter_rank=adapter_rank)
         d_ce = client_model.SPLIT_DIMS[split_depth]
         edge_model = edge_cls(in_dim=d_ce, residual=residual)
         d_ec = d_ce if residual else 256

@@ -306,6 +306,8 @@ def plan_final(state, args):
     ids = [register(state, "t3_final", "misfp_best", cfg, args.final_rounds, s, args.partition)
            for s in args.final_seeds]
     shared = {k: v for k, v in cfg.items() if not k.startswith("misfp_")}
+    if args.no_hsfp:   # the untouched H-SFP class cannot run a frozen client; matched baseline is added separately
+        return ids
     hsfp = {**shared, "misfp_variant": "hsfp"}
     ids += [register(state, "t3_final", "hsfp_matched", hsfp, args.final_rounds, s, args.partition)
             for s in args.final_seeds]
@@ -451,6 +453,7 @@ def main():
     ap.add_argument("--threads", type=int, default=6, help="CPU threads per run")
     ap.add_argument("--poll", type=int, default=30, help="seconds between checks")
     ap.add_argument("--show-test", action="store_true")
+    ap.add_argument("--no-hsfp", action="store_true", help="t3_final: MiSFP seeds only")
     ap.add_argument("--comm-ratio", type=float, default=None,
                     help="only select runs whose communication per round is at most this multiple "
                          "of the default K4 run's; pass the same value on every call")

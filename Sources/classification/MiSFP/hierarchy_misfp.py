@@ -26,15 +26,16 @@ from typing import Dict
 import numpy as np
 import psutil
 import torch
+import torch.nn.functional as F
 from torch import nn
 from torch.utils.data import DataLoader
 
-from ehsfp.communication import add_communication
+from ehsfp.communication import add_communication, mb_of
 from hierarchy import (HierarchicalFL, average_state_dicts, build_edge_ssl_transforms,
                        get_model_size_MB, supervised_contrastive_loss)
 from misfp import (ClassMixture, FeatureSpace, FitConfig, MixturePacket, MixtureTransport,
                    between_source_dispersion, collapse_baseline_average, component_nbytes,
-                   compress_classes, corr_cholesky, fit_class_mixture, make_generator,
+                   compress_classes, corr_cholesky, derive_seed, fit_class_mixture, make_generator,
                    mixture_log_prob, packet_nbytes, pool_packets, pool_shared, sample_component,
                    synthesize, transmit)
 from misfp.packets import CLASS_OVERHEAD_BYTES, shared_cov_nbytes
@@ -104,6 +105,26 @@ class MiSFPHierarchicalFL(HierarchicalFL):
         self.var_floor = float(misfp_cfg["misfp_sample_var_floor"])
         self.merge_rule = str(misfp_cfg.get("misfp_merge_rule", "moment"))
         self.client_frozen = bool(self.args.get("client_frozen", False))
+        # --- Path A: trainable residual adapter on the frozen pooled feature (all off by default) ---
+        self.adapter_rank = int(self.args.get("client_adapter_rank", 0) or 0)
+        self.adapter_on = self.adapter_rank > 0
+        if self.adapter_on:
+            self.adapter_loss = str(self.args.get("client_adapter_loss", "anchor"))
+            self.anchors_on = self.adapter_loss == "anchor"   # supcon control uses no anchors, no anchor traffic
+            self.adapter_mu = float(self.args.get("client_adapter_mu", 0.0))
+            self.adapter_tau = float(self.args.get("client_adapter_tau", 0.1))
+            self.adapter_lr = float(self.args.get("client_adapter_lr", 1e-3))
+            self.anchor_beta = float(self.args.get("client_anchor_beta", 0.9))
+            self._adapter_keys = [k for k in self.client_model.state_dict() if k.startswith("adapter.")]
+            self._adapter_MB = mb_of({k: v for k, v in self.client_model.state_dict().items()
+                                      if k.startswith("adapter.")})
+            C = int(self.args["num_classes"])
+            self._anchors = None            # cloud copy, [C, d] float32, unit rows
+            self._anchor_version = 0
+            self._anchor_acc = {}           # eid -> [sum [C, d] float64, count [C] float64] since last cloud update
+            self._client_anchor_version = {}  # cid -> version of the anchors that client has cached
+            self._adapter_contrib = {}      # eid -> participations since the last cloud-level adapter sync
+            self._anchor_MB = C * int(self.client_model.SPLIT_DIMS[int(self.args.get("client_split_depth", 2) or 2)]) * 2 / (1024 ** 2)  # fp16
         self.shared_cov_on = bool(misfp_cfg.get("misfp_shared_cov", False))
         self.corr_shrink = float(misfp_cfg.get("misfp_corr_shrink", 0.1))
         self.precision = misfp_cfg["misfp_precision"]
@@ -224,7 +245,9 @@ class MiSFPHierarchicalFL(HierarchicalFL):
         snapshot = None
         if self.mcfg["misfp_extraction"] == "shared_snapshot":
             snapshot = self._round_snapshot()  # built before any client trains this round
-        if self.client_frozen:
+        if self.adapter_on:
+            model = self._adapter_client_phase(cid, loader, ssl_epochs)
+        elif self.client_frozen:
             # Public pretrained encoder: no local training and no model transfer (nothing to sync).
             model = self._work_client.to(self.device).eval()
         else:
@@ -278,6 +301,151 @@ class MiSFPHierarchicalFL(HierarchicalFL):
         self._round["client_compress"].append(rep)
         self.totals["time_client_compress_s"] += time.perf_counter() - t0
         return self._send(packet, "client_to_edge_MB"), support
+
+    # ------------------------------------------------------------ Path A: adapter
+    def _adapter_client_phase(self, cid, loader, ssl_epochs):
+        """Local adapter training on the frozen encoder. Returns the (eval-mode) work model.
+
+        Only the adapter is trained and transmitted; the encoder is public. No activations or
+        gradients leave the client. Bytes: adapter down at episode start (+ anchors when the
+        client's cached copy is stale); adapter up at the edge aggregation (counted there)."""
+        eid = self.connectivity[-1][cid]
+        model = self._work_client.to(self.device)
+        model.load_state_dict(self.edge_client_state[eid])
+        add_communication(self.comm_tracker, "edge_to_client_MB", mb=self._adapter_MB)
+        if self.adapter_loss == "supcon":
+            # inherited SupCon training; it counts the full model, so swap that for adapter bytes
+            full_mb = get_model_size_MB(self.edge_client_state[eid])
+            super()._client_ssl_extraction_phase(cid, loader, ssl_epochs)
+            add_communication(self.comm_tracker, "edge_to_client_MB", mb=-full_mb)
+        else:
+            if self._anchors is not None:
+                if self._client_anchor_version.get(cid) != self._anchor_version:
+                    add_communication(self.comm_tracker, "edge_to_client_MB", mb=self._anchor_MB)
+                    self._client_anchor_version[cid] = self._anchor_version
+                self._train_adapter_anchor(model, cid, loader, ssl_epochs)
+            # (no anchors yet, i.e. round 1: the adapter stays at identity)
+            sd = model.state_dict()
+            ad = {k: sd[k].detach().float().clone() for k in self._adapter_keys}
+            if eid not in self._client_sum:
+                self._client_sum[eid], self._client_cnt[eid] = ad, 1
+            else:
+                for k in self._adapter_keys:
+                    self._client_sum[eid][k] += ad[k]
+                self._client_cnt[eid] += 1
+        self._adapter_contrib[eid] = self._adapter_contrib.get(eid, 0) + 1
+        return model.eval()
+
+    def _train_adapter_anchor(self, model, cid, loader, epochs):
+        """L = CE(cos(a(z), anchors) / tau, y) + mu * ||a(z) - z||^2 / ||z||^2, adapter parameters only.
+
+        Runs under a forked RNG with a (round, client) seed, so it never perturbs the global
+        random stream (and lr = 0 reproduces the frozen run exactly)."""
+        dev = self.device
+        adapter = model.adapter
+        anchors = self._anchors.to(dev)
+        lr = self.adapter_lr * self._sched_factor()
+        opt = torch.optim.Adam(adapter.parameters(), lr=lr, weight_decay=self.args["weight_decay"])
+        model.eval()
+        adapter.train()
+        devices = [torch.cuda.current_device()] if dev.type == "cuda" else []
+        with torch.random.fork_rng(devices=devices):
+            torch.manual_seed(derive_seed(self.seed, "adapter", self._current_round, int(cid)))
+            # The base transform (resize + normalise) is identical every epoch; only the GPU-side random
+            # augmentation differs. Cache the client's images once and reshuffle batches from the cache.
+            xs, ys = [], []
+            for data, target in loader:
+                xs.append(data); ys.append(target)
+            X_all, Y_all = torch.cat(xs).to(dev), torch.cat(ys).to(dev)
+            n_all, bs = X_all.shape[0], int(loader.batch_size or 16)
+            drop_last = bool(getattr(loader, "drop_last", False))
+            for _ in range(epochs):
+                order = torch.randperm(n_all, device=dev)
+                stop = (n_all // bs) * bs if drop_last else n_all
+                for s in range(0, stop, bs):
+                    sel = order[s:s + bs]
+                    data, target = X_all[sel], Y_all[sel]
+                    view = self.ssl_transforms(data)
+                    with torch.no_grad():
+                        z = model.part(view).float().flatten(1)      # frozen encoder, fp32
+                    a = adapter(z)
+                    logits = F.normalize(a, dim=1) @ anchors.T / self.adapter_tau
+                    loss = F.cross_entropy(logits, target)
+                    if self.adapter_mu > 0:
+                        loss = loss + self.adapter_mu * ((a - z).pow(2).sum(1) / z.pow(2).sum(1).clamp_min(1e-12)).mean()
+                    opt.zero_grad(set_to_none=True)
+                    loss.backward()
+                    opt.step()
+        adapter.eval()
+
+    def _accumulate_anchor_stats(self, eid, pooled):
+        """Edge side: add this round's pooled client class means (adapter space) to its running sums."""
+        C = int(self.args["num_classes"])
+        acc = self._anchor_acc.get(eid)
+        for c, cm in pooled.items():
+            if acc is None:
+                acc = self._anchor_acc[eid] = [torch.zeros(C, cm.d, dtype=torch.float64),
+                                               torch.zeros(C, dtype=torch.float64)]
+            n = float(cm.total)
+            acc[0][int(c)] += n * cm.mixture_mean()
+            acc[1][int(c)] += n
+
+    def _update_anchors(self):
+        """Cloud side: FedNCM-style class means from the edges' sums, unit-normalised; EMA after the first."""
+        if not self._anchor_acc:
+            return
+        S = sum(a[0] for a in self._anchor_acc.values())
+        N = sum(a[1] for a in self._anchor_acc.values())
+        present = N > 0
+        new = torch.zeros_like(S)
+        new[present] = S[present] / N[present, None]
+        new = F.normalize(new, dim=1)
+        if self._anchors is None:
+            A = new.float()
+        else:
+            A = self._anchors.clone().double()
+            A[present] = F.normalize(self.anchor_beta * A[present] + (1.0 - self.anchor_beta) * new[present], dim=1)
+            A = A.float()
+        self._anchors = A
+        self._anchor_version += 1
+        n_edges = int(self.args["mid_server"][0])
+        add_communication(self.comm_tracker, "edge_to_cloud_MB", mb=self._anchor_MB, copies=len(self._anchor_acc))
+        add_communication(self.comm_tracker, "cloud_to_edge_MB", mb=self._anchor_MB, copies=n_edges)
+        self._anchor_acc = {}
+
+    def edge_server_aggregation(self):
+        if not self.adapter_on:
+            return super().edge_server_aggregation()
+        print("Edge Aggregation Started (adapter only)")
+        for eid, cnt in list(self._client_cnt.items()):
+            if cnt == 0:
+                continue
+            for k in self._adapter_keys:
+                ref = self.edge_client_state[eid][k]
+                self.edge_client_state[eid][k] = (self._client_sum[eid][k] / cnt).to(ref.dtype).cpu()
+            add_communication(self.comm_tracker, "client_to_edge_MB", mb=self._adapter_MB, copies=cnt)
+        self._client_sum, self._client_cnt = {}, {}
+        self.edge_cache = {eid: {"edge_model": self.structure[0][eid].state_dict()}
+                           for eid in self.structure[0]}
+
+    def cloud_aggregation(self):
+        super().cloud_aggregation()
+        if not self.adapter_on:
+            return
+        w = {e: float(self._adapter_contrib.get(e, 0)) for e in self.edge_client_state}
+        tot = sum(w.values())
+        if tot > 0:
+            for k in self._adapter_keys:
+                ref = next(iter(self.edge_client_state.values()))[k]
+                g = sum(self.edge_client_state[e][k].float() * (w[e] / tot) for e in w if w[e] > 0)
+                for e in self.edge_client_state:
+                    self.edge_client_state[e][k] = g.to(ref.dtype).clone()
+            add_communication(self.comm_tracker, "edge_to_cloud_MB", mb=self._adapter_MB,
+                              copies=sum(1 for e in w if w[e] > 0))
+            add_communication(self.comm_tracker, "cloud_to_edge_MB", mb=self._adapter_MB,
+                              copies=len(self.edge_client_state))
+        self._adapter_contrib = {}
+        self._update_anchors()
 
     # ------------------------------------------------------------------ edge
     def _train_edge_ssl(self, model, eid, features, labels, ssl_epochs):
@@ -344,6 +512,8 @@ class MiSFPHierarchicalFL(HierarchicalFL):
             pooled = pool_packets(packets)
         for c, cm in pooled.items():  # keep for the held-out diagnostic
             self._last_client_pool.setdefault(c, []).append(cm)
+        if self.adapter_on and self.anchors_on:
+            self._accumulate_anchor_stats(int(eid), pooled)
         cap = self.mcfg["misfp_edge_pool_cap"]
         safety = self.mcfg["misfp_edge_pool_safety_cap"]
         cap = safety if cap is None else min(int(cap), int(safety))
@@ -489,6 +659,8 @@ class MiSFPHierarchicalFL(HierarchicalFL):
 
     # ------------------------------------------------- per-round log + diag
     def _run_validation(self, valid_dataset, best_val_top1, epoch):
+        if self.adapter_on and self.anchors_on and self._anchors is None:
+            self._update_anchors()   # round 1: initial anchors from the first round's pooled statistics
         out = super()._run_validation(valid_dataset, best_val_top1, epoch)
         self._flush_round(epoch)
         if (self.mcfg["misfp_heldout_diagnostic"] and epoch == self._sched_total_epochs
