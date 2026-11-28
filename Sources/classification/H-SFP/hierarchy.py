@@ -2046,6 +2046,9 @@ class HierarchicalFL:
     ):
         # Total epochs for the (optional) warmup+cosine LR schedule
         self._sched_total_epochs = epochs
+        # stop_after_round: run only the first k rounds of an `epochs`-round run (the LR
+        # schedule still spans `epochs`), so the k rounds are identical to a longer run's.
+        last_round = min(epochs, int(config.get("stop_after_round") or epochs))
         self.initialize_optimizers()
 
         # Read config
@@ -2089,7 +2092,7 @@ class HierarchicalFL:
             "drop_last": True
         }
 
-        for epoch in range(start_epoch, epochs + 1):
+        for epoch in range(start_epoch, last_round + 1):
             print(f"\n{'='*20} EPOCH {epoch}/{epochs} {'='*20}")
             epoch_start_time = time.time()
             round_communication_start = communication_snapshot(self.comm_tracker)
@@ -2441,7 +2444,7 @@ class HierarchicalFL:
             # checkpoint is captured fairly. eval_every defaults to 1 (every
             # epoch); always evaluate on the final epoch too.
             eval_every = max(int(self.args.get("eval_every", 1)), 1)
-            if epoch % eval_every == 0 or epoch == epochs:
+            if epoch % eval_every == 0 or epoch == last_round:
                 (
                     f1, accuracy, current_best_val_top1, model_snapshot,
                     all_preds, all_targets,
@@ -2449,7 +2452,7 @@ class HierarchicalFL:
                 current_result = {
                     "round": epoch, "accuracy": accuracy, "macro_f1": f1
                 }
-                if epoch == epochs:
+                if epoch == last_round:
                     last_round_result = current_result
                     save_prediction_artifact(
                         os.path.join(artifact_dir, "last_round_predictions.npz"),
