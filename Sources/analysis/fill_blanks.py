@@ -45,25 +45,43 @@ def run_dir(root, cond, seed):
     return os.path.join(root, f"{cond}_s{seed}")
 
 
-def load(root, cond, seeds):
+def oracle_rounds(d):
+    try:
+        with open(os.path.join(d, "oracle.csv")) as fh:
+            return {int(r["round"]) for r in csv.DictReader(fh)}
+    except FileNotFoundError:
+        return set()
+
+
+def load(root, cond, seeds, max_round=None):
+    """Finished runs; with max_round, a run counts once its oracle has logged round max_round
+    (the 200-round gate run supplies T3a-ref seed 0 this way, before its DONE)."""
     runs = []
     for s in seeds:
         d = run_dir(root, cond, s)
-        if not os.path.exists(os.path.join(d, "DONE")):
+        done = os.path.exists(os.path.join(d, "DONE"))
+        if max_round is not None:
+            if max_round not in oracle_rounds(d):
+                continue
+        elif not done:
             continue
+        sp = os.path.join(d, "summary.json")
         runs.append({"seed": s, "dir": d, "id": os.path.basename(d),
-                     "summary": json.load(open(os.path.join(d, "summary.json")))})
+                     "summary": json.load(open(sp)) if os.path.exists(sp) else {}})
     have = [r["seed"] for r in runs]
     if have != list(seeds):
         sys.exit(f"FAIL: {cond} has seeds {have}, expected {list(seeds)}")
     return runs
 
 
-def time_avg(d, tier):
-    """Round average of (learner-mean kappa, learner-mean Delta_proto) over all oracle rounds."""
+def time_avg(d, tier, max_round=None):
+    """Round average of (learner-mean kappa, learner-mean Delta_proto) over all oracle rounds
+    (rounds <= max_round when given)."""
     by_round = {}
     with open(os.path.join(d, "oracle.csv")) as fh:
         for r in csv.DictReader(fh):
+            if max_round is not None and int(r["round"]) > max_round:
+                continue
             if r["tier"] == tier:
                 by_round.setdefault(int(r["round"]), []).append(r)
     if not by_round:
@@ -86,8 +104,20 @@ def acc(run):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", default=os.path.join(HERE, "..", "results"))
-    ap.add_argument("--seeds", default="0,1,2,3,4")
+    ap.add_argument("--seeds", default="0,1,2")
+    ap.add_argument("--max-round", type=int, default=60, help="Table III: oracle rounds <= this")
+    ap.add_argument("--paired", action="store_true", help="also run the Full-vs-LW paired tests")
+    ap.add_argument("--gate", action="store_true", help="only report the reproduction gate")
     a = ap.parse_args()
+    if a.gate:
+        d = run_dir(a.root, "T3a-ref", 0)
+        if not os.path.exists(os.path.join(d, "DONE")):
+            sys.exit("gate run T3a-ref_s0 not finished")
+        v = 100 * float(json.load(open(os.path.join(d, "summary.json")))["test_accuracy"])
+        m, sd = DRAFT_FULL["T3a-ref"]
+        print(f"gate: T3a-ref_s0 test accuracy {v:.2f} vs draft {m} +- {sd}: "
+              + ("PASS" if abs(v - m) <= sd else "FAIL"))
+        return
     seeds = [int(s) for s in a.seeds.split(",")]
     os.makedirs(OUT, exist_ok=True)
     prov = []
@@ -95,11 +125,11 @@ def main():
     # ---- Table III
     t3 = []
     for block, label, cond in T3_ROWS:
-        runs = load(a.root, cond, seeds)
+        runs = load(a.root, cond, seeds, max_round=a.max_round)
         vals = {"ke": [], "de": [], "kg": [], "dg": []}
         for r in runs:
-            ke, de, _ = time_avg(r["dir"], "edge")
-            kg, dg, _ = time_avg(r["dir"], "cloud")
+            ke, de, _ = time_avg(r["dir"], "edge", a.max_round)
+            kg, dg, _ = time_avg(r["dir"], "cloud", a.max_round)
             for k, v in zip(vals, (ke, de, kg, dg)):
                 vals[k].append(v)
         row = {k: mean_std(v) for k, v in vals.items()}
@@ -107,7 +137,7 @@ def main():
         ids = ";".join(r["id"] for r in runs)
         for k, name in [("ke", "kappa_e"), ("de", "Delta_e"), ("kg", "kappa_g"), ("dg", "Delta_g")]:
             prov.append(["experiments.tex tab:drift_coverage", f"{cond} {name}",
-                         "%.4f +- %.4f" % row[k], ids, "oracle.csv round average; mean+-std over seeds"])
+                         "%.4f +- %.4f" % row[k], ids, f"oracle.csv average over rounds <= {a.max_round}; mean+-std over seeds"])
 
     def cell(ms, nd):
         return f"{ms[0]:.{nd}f} {{\\scriptsize $\\pm$ {ms[1]:.{nd}f}}}"
@@ -124,7 +154,7 @@ def main():
 
     # ---- paired tests (Full minus LW, same seeds)
     pt, cons = [], []
-    for name, full, lw in PAIRS:
+    for name, full, lw in (PAIRS if a.paired else []):
         fr = {r["seed"]: acc(r) for r in load(a.root, full, seeds)}
         lr = {r["seed"]: acc(r) for r in load(a.root, lw, seeds)}
         d = [fr[s] - lr[s] for s in seeds]

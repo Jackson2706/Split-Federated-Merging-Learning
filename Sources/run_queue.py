@@ -40,7 +40,8 @@ KEY_MAP = {"alpha": "--alpha", "tau": "--max-delay", "p_train": "--p-train",
            "drift_comp": "--drift-comp", "dc_window": "--dc-window",
            "dc_src_bonus": "--dc-src-bonus", "dc_min_weight": "--dc-min-weight",
            "alpha_mode": "--alpha-mode", "alpha_min": "--alpha-min",
-           "accum": "--accum-gamma", "synthesis": "--set synthesis="}
+           "accum": "--accum-gamma", "synthesis": "--set synthesis=",
+           "stop": "--set stop_after_round=", "eval_every": "--set eval_every="}
 OUT_ROOT = "results"
 # -------------------------------------------------------------------------------
 
