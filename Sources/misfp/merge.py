@@ -353,14 +353,33 @@ def pool_groups(cm: ClassMixture, groups, pooling: str = "moment") -> ClassMixtu
     return ClassMixture(cm.class_id, torch.cat(n), torch.cat(mu), torch.cat(v)).canonical()
 
 
+def subset_log_density(cm: ClassMixture, stats, X: torch.Tensor, floor: float) -> torch.Tensor:
+    """L[S, x] = log(N_S / N_tot) + log Normal(x | M_S, diag max(V_S, floor)) for every non-empty
+    subset S (bitmask) of the components of ``cm``: the density of the moment-pooled group S as a
+    mixture component. Any partition's log q(x) is logsumexp of L over its groups' masks."""
+    N, M, V, _ = stats
+    R = cm.R
+    Vf = V.clamp_min(floor)
+    L = torch.empty(1 << R, X.shape[0], dtype=torch.float64)
+    L[0] = -float("inf")
+    logw = (N / N[(1 << R) - 1]).clamp_min(1e-300).log()
+    for mask in range(1, 1 << R):
+        z = (X - M[mask]) ** 2 / Vf[mask]
+        L[mask] = logw[mask] - 0.5 * (cm.d * LOG_2PI + Vf[mask].log().sum() + z.sum(1))
+    return L
+
+
 def exhaustive_merge(cm: ClassMixture, m: int, objective: str = "j", samples=None,
-                     var_floor: Optional[float] = None, max_chunk_elems: int = 20_000_000):
+                     var_floor: Optional[float] = None, max_chunk_elems: int = 20_000_000,
+                     cache: Optional[dict] = None):
     """OFFLINE ONLY. Best partition of the R components into exactly m groups.
 
     objective="j":  minimise J (Delta's objective lifted to partitions).
     objective="kl": minimise the Monte-Carlo KL(p||q) estimate on ``samples`` = (X [N,d], logp [N])
                     drawn from p; log densities use floored variances (``var_floor``, default
                     class_var_floor(p)). The SAME samples must be used to score other rules.
+    ``cache`` (optional dict) keeps the subset statistics / density table across calls on the SAME
+    mixture, samples and floor (it only saves time; results are identical).
     Groups (of INPUT indices) are moment-pooled with pool_two. Ties go to the first partition in
     restricted-growth order over the canonical component order.
     Returns (mixture, groups, info)."""
@@ -373,7 +392,13 @@ def exhaustive_merge(cm: ClassMixture, m: int, objective: str = "j", samples=Non
         raise ValueError(f"need 1 <= m <= R, got m={m}, R={R}")
     if objective not in ("j", "kl"):
         raise ValueError("objective must be 'j' or 'kl'")
-    N, M, V, J = _subset_stats(cm)
+    if cache is not None and "stats" in cache:
+        stats = cache["stats"]
+    else:
+        stats = _subset_stats(cm)
+        if cache is not None:
+            cache["stats"] = stats
+    N, M, V, J = stats
     parts = list(_set_partitions(R, m))
     masks = torch.zeros(len(parts), m, dtype=torch.long)
     for p_i, a in enumerate(parts):
@@ -386,14 +411,12 @@ def exhaustive_merge(cm: ClassMixture, m: int, objective: str = "j", samples=Non
             raise ValueError("objective='kl' needs samples=(X, logp)")
         X, logp = samples
         fl = class_var_floor(cm) if var_floor is None else float(var_floor)
-        Vf = V.clamp_min(fl)
-        # L[S, x] = log(N_S / N_tot) + log Normal(x | M_S, diag Vf_S)
-        L = torch.empty(1 << R, X.shape[0], dtype=torch.float64)
-        L[0] = -float("inf")
-        logw = (N / N[(1 << R) - 1]).clamp_min(1e-300).log()
-        for mask in range(1, 1 << R):
-            z = (X - M[mask]) ** 2 / Vf[mask]
-            L[mask] = logw[mask] - 0.5 * (cm.d * LOG_2PI + Vf[mask].log().sum() + z.sum(1))
+        if cache is not None and "L" in cache:  # caller guarantees the same samples / floor
+            L = cache["L"]
+        else:
+            L = subset_log_density(cm, stats, X, fl)
+            if cache is not None:
+                cache["L"] = L
         chunk = max(1, max_chunk_elems // (m * X.shape[0]))
         score = torch.empty(len(parts), dtype=torch.float64)
         for s in range(0, len(parts), chunk):

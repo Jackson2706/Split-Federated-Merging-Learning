@@ -66,6 +66,9 @@ MISFP_DEFAULTS: Dict[str, Any] = {
     # --- diagnostics ---
     "misfp_heldout_diagnostic": True,
     "misfp_diag_pca_classes": 4,
+    # --- offline merge-rule study: dump per-client features + pooled edge-input mixtures ---
+    "misfp_dump_dir": None,  # None = off (no I/O, no behaviour change)
+    "misfp_dump_rounds": [5, 30, 60],
 }
 
 VARIANT_PRESETS: Dict[str, Dict[str, Any]] = {

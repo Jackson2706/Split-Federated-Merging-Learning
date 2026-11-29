@@ -104,6 +104,14 @@ class MiSFPHierarchicalFL(HierarchicalFL):
         )
         self.var_floor = float(misfp_cfg["misfp_sample_var_floor"])
         self.merge_rule = str(misfp_cfg.get("misfp_merge_rule", "moment"))
+        # Offline merge-rule study: write-only dump of client features / pooled edge mixtures.
+        self._dump_dir = misfp_cfg.get("misfp_dump_dir")
+        _dr = misfp_cfg.get("misfp_dump_rounds") or []
+        if isinstance(_dr, str):  # --set passes strings: "5,30,60" or "[5,30,60]"
+            _dr = [t for t in _dr.strip("[]() ").replace(" ", "").split(",") if t]
+        elif isinstance(_dr, int):
+            _dr = [_dr]
+        self._dump_rounds = {int(r) for r in _dr}
         self.client_frozen = bool(self.args.get("client_frozen", False))
         # --- Path A: trainable residual adapter on the frozen pooled feature (all off by default) ---
         self.adapter_rank = int(self.args.get("client_adapter_rank", 0) or 0)
@@ -157,6 +165,42 @@ class MiSFPHierarchicalFL(HierarchicalFL):
         if self._round is None or self._round["round"] != self._current_round:
             self._round = self._new_round_log()
             self._last_client_pool = {}
+
+    def _dump_active(self):
+        return bool(self._dump_dir) and int(self._current_round) in self._dump_rounds
+
+    def _dump_client_features(self, cid, Xf, y):
+        """Write-only (no RNG, no state): the per-client features the local mixtures were fitted on.
+        float32 is lossless here: features come out of the model in float32."""
+        if not self._dump_active():
+            return
+        import os
+        d = os.path.join(self._dump_dir, "r%03d" % self._current_round)
+        os.makedirs(d, exist_ok=True)
+        torch.save({"client": int(cid), "round": int(self._current_round),
+                    "X": Xf.float().cpu().clone(), "y": y.to(torch.int16).cpu().clone()},
+                   os.path.join(d, "client_%04d.pt" % int(cid)))
+
+    def _dump_edge_pool(self, eid, packets, pooled):
+        """Write-only: the edge-INPUT pooled mixtures (before any edge-input cap), with the
+        source packet index of every component."""
+        if not self._dump_active():
+            return
+        import os
+        d = os.path.join(self._dump_dir, "r%03d" % self._current_round)
+        os.makedirs(d, exist_ok=True)
+        classes = {}
+        for c, cm in pooled.items():
+            src = []
+            for pi, p in enumerate(packets):
+                if c in p.classes:
+                    src += [pi] * p.classes[c].R
+            classes[int(c)] = {"counts": cm.counts.clone(), "means": cm.means.clone(),
+                               "variances": cm.variances.clone(), "src": src}
+        torch.save({"edge": int(eid), "round": int(self._current_round),
+                    "sources": [p.source for p in packets], "classes": classes,
+                    "seed": int(self.seed), "fit_cfg": dict(vars(self.fit_cfg))},
+                   os.path.join(d, "edge_%02d.pt" % int(eid)))
 
     def _space(self, boundary, dim, shape):
         if boundary == "client_to_edge":
@@ -278,6 +322,7 @@ class MiSFPHierarchicalFL(HierarchicalFL):
                 classes[c] = cm
                 support[c] = int(round(cm.total))
         self.totals["time_local_fit_s"] += time.perf_counter() - t0
+        self._dump_client_features(cid, Xf, y)
         self._round["selected_clients"].append(int(cid))
         if not classes:
             return None, {}
@@ -510,6 +555,7 @@ class MiSFPHierarchicalFL(HierarchicalFL):
             pooled = {c: collapse_baseline_average(v) for c, v in sorted(per_class.items())}
         else:
             pooled = pool_packets(packets)
+        self._dump_edge_pool(eid, packets, pooled)
         for c, cm in pooled.items():  # keep for the held-out diagnostic
             self._last_client_pool.setdefault(c, []).append(cm)
         if self.adapter_on and self.anchors_on:
