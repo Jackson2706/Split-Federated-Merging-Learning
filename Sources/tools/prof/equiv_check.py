@@ -26,14 +26,14 @@ LOSS_COLS = ("round", "cloud_loss", "edge_loss", "client_loss", "no_valid_miniba
 ACC_COLS = ("accuracy", "macro_f1")
 
 
-def run(out, extra, env, device):
+def run(out, extra, env, device, root=ROOT):
     cmd = [sys.executable, "main.py", "--task", "classification", "--method", "h-sfp",
            "--cfg", "configs/debug.yaml", "--seed", "0", "--out", out, *REF, *extra]
     e = {**os.environ, **env}
     e.pop("PYTHONPATH", None)
     if device == "cpu":
         e["CUDA_VISIBLE_DEVICES"] = ""
-    r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, env=e)
+    r = subprocess.run(cmd, cwd=root, capture_output=True, text=True, env=e)
     if r.returncode != 0:
         sys.exit(f"run failed: {' '.join(cmd)}\n{r.stdout[-2000:]}\n{r.stderr[-2000:]}")
 
@@ -56,13 +56,14 @@ def main():
     ap.add_argument("--base-env", default="")
     ap.add_argument("--cand-env", default="")
     ap.add_argument("--skip-acc", action="store_true")
+    ap.add_argument("--base-root", default=ROOT, help="code tree (Sources dir) for the baseline run")
     a = ap.parse_args()
     b, c = os.path.join(a.out, "base"), os.path.join(a.out, "cand")
     for d in (b, c):
         if os.path.exists(d):
             sys.exit(f"{d} exists; use a fresh OUTDIR")
-    run(b, shlex.split(a.base), env_arg(a.base_env), a.device)
-    run(c, shlex.split(a.cand), env_arg(a.cand_env), a.device)
+    run(os.path.abspath(b), shlex.split(a.base), env_arg(a.base_env), a.device, a.base_root)
+    run(os.path.abspath(c), shlex.split(a.cand), env_arg(a.cand_env), a.device)
     bad = []
     mb, mc = rows(os.path.join(b, "metrics.csv")), rows(os.path.join(c, "metrics.csv"))
     if len(mb) != len(mc):

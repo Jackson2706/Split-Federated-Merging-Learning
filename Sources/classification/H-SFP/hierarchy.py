@@ -357,6 +357,13 @@ class DatasetSplit(Dataset):
 
 METRICS_COLUMNS = ["round", "accuracy", "macro_f1", "cloud_loss", "edge_loss", "client_loss",
                    "no_valid_minibatch", "episodes", "round_time_s", "gpu_peak_alloc_gb", "gpu_peak_reserved_gb"]
+def _dicts_to_device(dicts, device):
+    """Copy the (CPU) memory statistics used by PRC to `device` once per phase.
+    The loss called .to(device) on every class tensor in every minibatch; an exact
+    host-to-device copy made once gives the same values with no per-batch transfer."""
+    return tuple({c: t.detach().to(device) for c, t in d.items()} for d in dicts)
+
+
 ORACLE_COLUMNS = ["round", "tier", "learner", "n_active", "n_ref_classes", "kappa", "delta_proto",
                   "mean_term", "cov_term", "cov_type", "shared_classes", "eps_ref", "no_valid_round",
                   "restored", "replay_classes", "masked_removed", "n_ref_sources", "n_used_sources",
@@ -1294,7 +1301,7 @@ class HierarchicalFL:
                     if self.ecfg["use_prc_loss"] and self.client_memory is not None and len(self.client_memory) > 0:
                         if prc_inputs is None:
                             prc_inputs = (
-                                *self.client_memory.to_proto_dist_dicts(),
+                                *_dicts_to_device(self.client_memory.to_proto_dist_dicts(), self.device),
                                 *aggregate_proto_dicts({
                                     cid: client_outputs[cid] for cid in cids
                                     if cid in client_outputs and client_outputs[cid] is not None
@@ -1488,7 +1495,7 @@ class HierarchicalFL:
                     if self.ecfg["use_prc_loss"] and self.edge_memory is not None and len(self.edge_memory) > 0:
                         if prc_inputs is None:
                             prc_inputs = (
-                                *self.edge_memory.to_proto_dist_dicts(),
+                                *_dicts_to_device(self.edge_memory.to_proto_dist_dicts(), self.device),
                                 *aggregate_proto_dicts(edge_outputs, device=self.device),
                             )
                         mem_p, mem_d, cur_p, cur_d = prc_inputs
