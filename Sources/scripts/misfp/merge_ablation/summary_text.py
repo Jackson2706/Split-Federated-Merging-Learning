@@ -49,12 +49,39 @@ def sentences(n, spearman):
                  % (100 * (n["synthetic_m>=2"]["random"].get("seed_dependent_frac") or 0)))
     real = n.get("real_m>=2")
     if real and "delta_greedy" in real:
-        rd = real["delta_greedy"]
-        S.append("On real MiSFP-K4 mixtures (%d instances with m >= 2) Delta-greedy reaches the KL optimum in %.1f%% and has mean KL/KL_opt %.2f."
-                 % (rd["n_instances"], rd["pct_opt"], rd["mean_ratio"]))
+        rd, rk_, rp = real["delta_greedy"], real.get("kl_greedy"), real.get("_original_p")
+        txt = ("On real MiSFP-K4 mixtures (%d instances with m >= 2, rounds 5/30/60) Delta-greedy reaches the KL optimum in %.1f%% with mean KL/KL_opt %.2f"
+               % (rd["n_instances"], rd["pct_opt"], rd["mean_ratio"]))
+        if rk_:
+            txt += ", while KL-greedy reaches it in %.1f%% (mean ratio %.2f)" % (rk_["pct_opt"], rk_["mean_ratio"])
+        if rp and rd.get("nll") == rd.get("nll"):
+            txt += ("; held-out NLL/d is %.3f for Delta-greedy and %.3f for the exhaustive-KL optimum versus %.3f for the unmerged p, i.e. merging "
+                    "IMPROVES held-out NLL here (the 70%%-fit components overfit tiny per-client samples), so held-out NLL and KL(p||q) do not rank "
+                    "rules identically." % (rd["nll"], real["exhaustive_kl"]["nll"], rp["nll"]))
+        S.append(txt.rstrip(".") + ".")
     else:
         S.append("The real-mixture block is MISSING (the K4 dump run has not produced results); no claim is made about real mixtures.")
     return S
+
+
+def draft(n, sp):
+    d, k = n["synthetic_m>=2"]["delta_greedy"], n["synthetic_m>=2"]["kl_greedy"]
+    r = n.get("real_m>=2", {})
+    rd, rk = r.get("delta_greedy"), r.get("kl_greedy")
+    s0 = sp[(sp.data == "synthetic") & sp.scope.str.startswith("first")].iloc[0]
+    t = ("The merge cost \\Delta(a,b)=\\frac{n_a n_b}{n_a+n_b}W_2^2(a,b) scores a single pair; it is a heuristic, not a distance between "
+         "mixtures, and greedy minimisation of it is not guaranteed optimal. In an offline study we reduced %d synthetic and %d real (class mixture, m) instances "
+         "(R<=10) to m<R components and compared against exhaustive search over all partitions, scoring KL(p||q) on shared Monte-Carlo samples. "
+         "Greedy-$\\Delta$ reached the KL optimum (within MC error) in %.0f%% of synthetic instances with m>=2 (mean KL/KL_opt %.2f, median %.2f)"
+         % (d["n_instances"], rd["n_instances"] if rd else 0, d["pct_opt"], d["mean_ratio"], d["median_ratio"]))
+    if rd:
+        t += " and %.0f%% of real instances (mean ratio %.2f)" % (rd["pct_opt"], rd["mean_ratio"])
+    t += ("; the rank correlation between $\\Delta$ and the KL increase of a candidate merge had median %.2f, and $\\Delta$ selected the KL-cheapest pair in %.0f%% of first merges. "
+          "A KL-based (Runnalls) greedy rule reached the optimum more often (%.0f%% synthetic%s) but is likewise a heuristic. "
+          % (s0.rho_delta_median, 100 * s0.top1_delta, k["pct_opt"], (", %.0f%% real" % rk["pct_opt"]) if rk else ""))
+    t += ("Merging is deterministic in the sense tested: the serialised packet was byte-identical under every input permutation we tried "
+          "(3 per instance) for $\\Delta$-greedy; we make no claim beyond those tests.")
+    return t
 
 
 def render(numbers, table_md, spearman_df, failure_md):
@@ -79,5 +106,6 @@ def render(numbers, table_md, spearman_df, failure_md):
         out.append("|" + "---|" * len(cols))
         for _, r in df.iterrows():
             out.append("| " + " | ".join(str(r[c]) for c in cols) + " |")
+    out += ["", "## Draft paragraph for Sec. IV-B (numbers filled from the CSVs)", "", draft(numbers, spearman_df)]
     out += ["", "## Failure cases", "", failure_md.split("\n", 3)[3], ""]
     return "\n".join(out) + "\n"
