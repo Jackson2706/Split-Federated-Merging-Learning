@@ -145,16 +145,20 @@ class ClassMixture:
                             self.mixture_mean()[None], self.mixture_variance()[None],
                             torch.zeros(1, dtype=torch.int64))
 
+    def canonical_order(self) -> list:
+        """Permutation (list of old indices) that :meth:`canonical` applies."""
+        keys = []
+        for r in range(self.R):
+            keys.append((-float(self.counts[r]), tuple(self.means[r].tolist()),
+                         tuple(self.variances[r].tolist()), r))
+        return [k[-1] for k in sorted(keys)]
+
     def canonical(self) -> "ClassMixture":
         """Order components by (-count, mean, variance); re-id 0..R-1.
 
         Canonical ordering makes greedy merging independent of incoming
         component order / ids (permutation invariance)."""
-        keys = []
-        for r in range(self.R):
-            keys.append((-float(self.counts[r]), tuple(self.means[r].tolist()),
-                         tuple(self.variances[r].tolist()), r))
-        order = [k[-1] for k in sorted(keys)]
+        order = self.canonical_order()
         idx = torch.tensor(order, dtype=torch.long)
         return ClassMixture(self.class_id, self.counts[idx], self.means[idx],
                             self.variances[idx], torch.arange(self.R, dtype=torch.int64))

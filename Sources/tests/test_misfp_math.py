@@ -16,7 +16,7 @@ from misfp import (ClassMixture, FeatureSpace, FeatureSpaceMismatch, FitConfig, 
                    deserialize_packet, fit_class_mixture, get_misfp_config, make_generator,
                    merge_pair, mixture_log_prob, packet_nbytes, pool_packets, pool_two,
                    sample_mixture, serialize_packet, synthesize, transmit)
-from misfp.merge import greedy_merge_to_cap
+from misfp.merge import exhaustive_merge, greedy_merge_to_cap, pool_groups
 from misfp.packets import CLASS_OVERHEAD_BYTES
 
 D = torch.float64
@@ -380,6 +380,226 @@ class AdaptiveSelection(unittest.TestCase):
                                      make_generator(0))
         self.assertEqual(cm.R, 1)
         self.assertEqual(info["fallback"], "insufficient_validation_support")
+
+
+GOLDEN_DELTA_DIGEST = "e59c4e8f5708e3efc3395c8f33b56bc876dcd85b1f57a1b7c0b1ff511f784d5a"
+
+
+def _legacy_greedy_merge_to_cap(cm, cap, events=None, component_bytes=0, rule="moment"):
+    """Verbatim copy of greedy_merge_to_cap at git rev dfe4ca2 (before the merge-rule ablation)."""
+    from misfp.merge import MergeEvent, best_pair
+    cm = cm.canonical()
+    if cap is None:
+        return cm
+    if cap < 1:
+        raise ValueError("per-class cap must be >= 1")
+    while cm.R > cap:
+        cost, i, j = best_pair(cm)
+        if events is not None:
+            events.append(MergeEvent(cm.class_id, cost, float(cm.counts[i]),
+                                     float(cm.counts[j]), component_bytes))
+        cm = merge_pair(cm, i, j, rule)
+    return cm
+
+
+def _blobs(R, d, seed, n_lo=2, n_hi=60):
+    g = torch.Generator().manual_seed(seed)
+    n = torch.randint(n_lo, n_hi, (R,), generator=g).double()
+    mu = torch.randn(R, d, generator=g, dtype=D) * 2
+    v = torch.rand(R, d, generator=g, dtype=D) + 0.05
+    return ClassMixture(0, n, mu, v)
+
+
+def _bytes_of(classes, d):
+    pk = MixturePacket(FeatureSpace("client_to_edge", d, (d,), "client_to_edge/local"),
+                       "src", 1, classes, "float32")
+    return serialize_packet(pk)
+
+
+def _permuted(cm, seed):
+    perm = torch.randperm(cm.R, generator=torch.Generator().manual_seed(seed))
+    return ClassMixture(cm.class_id, cm.counts[perm], cm.means[perm], cm.variances[perm], perm.clone())
+
+
+class MergeRuleAblation(unittest.TestCase):
+    RULES = ("delta_greedy", "kl_greedy", "random")
+
+    def test_delta_greedy_default_matches_pre_ablation_code_byte_for_byte(self):
+        sys.path.insert(0, os.path.dirname(__file__))
+        import _golden_delta_fixtures as gf
+        self.assertEqual(gf.digest_all(), GOLDEN_DELTA_DIGEST)  # default arguments
+        self.assertEqual(
+            gf.digest_all(
+                compress=lambda *a, **k: compress_classes(*a, rule="delta_greedy", **k),
+                cap_fn=lambda cm, cap: greedy_merge_to_cap(cm, cap, select="delta_greedy")),
+            GOLDEN_DELTA_DIGEST)
+        # the name clash is guarded: a selection rule can no longer silently become a pooling rule
+        with self.assertRaises(ValueError):
+            greedy_merge_to_cap(_blobs(4, 2, 0), 2, rule="delta_greedy")
+
+    def test_delta_greedy_equals_verbatim_legacy_loop(self):
+        for seed in range(6):
+            cm = _blobs(3 + seed, 4, seed)
+            for cap in (None, 5, 2, 1):
+                ev_new, ev_old = [], []
+                a = greedy_merge_to_cap(cm, cap, ev_new, 7, select="delta_greedy")
+                b = _legacy_greedy_merge_to_cap(cm, cap, ev_old, 7)
+                self.assertEqual(_bytes_of({0: a}, 4), _bytes_of({0: b}, 4))
+                self.assertEqual([(e.cost, e.n_a, e.n_b) for e in ev_new],
+                                 [(e.cost, e.n_a, e.n_b) for e in ev_old])
+
+    def test_pairwise_rules_preserve_count_mean_second_moment(self):
+        from misfp.merge import RULE_PRESERVES_MOMENTS
+        cm = _blobs(9, 5, 3)
+        n0, mu0, v0 = cm.total, cm.mixture_mean(), cm.mixture_variance()
+        s0 = v0 + mu0 ** 2
+        for rule in self.RULES:
+            self.assertTrue(RULE_PRESERVES_MOMENTS[rule])
+            for cap in (6, 3, 2, 1):
+                out = greedy_merge_to_cap(cm, cap, select=rule, gen=make_generator("t", rule, cap))
+                self.assertEqual(out.R, cap)
+                self.assertAlmostEqual(out.total / n0, 1.0, delta=1e-9)
+                mu, v = out.mixture_mean(), out.mixture_variance()
+                torch.testing.assert_close(mu, mu0, rtol=1e-9, atol=1e-12)
+                torch.testing.assert_close(v + mu ** 2, s0, rtol=1e-9, atol=1e-12)
+
+    def test_pairwise_rules_preserve_moments_under_byte_budget(self):
+        d = 3
+        classes = {c: _blobs(6, d, 20 + c) for c in range(4)}
+        for c in classes:
+            classes[c] = ClassMixture(c, classes[c].counts, classes[c].means, classes[c].variances)
+        per = component_nbytes(d, "float32")
+        nb = lambda cl: 100 + sum(CLASS_OVERHEAD_BYTES + cm.R * per for cm in cl.values())  # noqa: E731
+        budget = nb(classes) - 9 * per
+        for rule in self.RULES + ("drop_smallest",):
+            out, rep = compress_classes(classes, None, budget, nb, per, rule=rule,
+                                        gen=make_generator("b", rule))
+            self.assertLessEqual(nb(out), budget)
+            self.assertEqual(len(rep.events), 9)
+            for c in classes:
+                self.assertAlmostEqual(out[c].total / classes[c].total, 1.0, delta=1e-9)
+                if rule != "drop_smallest":
+                    torch.testing.assert_close(out[c].mixture_mean(), classes[c].mixture_mean(),
+                                               rtol=1e-9, atol=1e-12)
+
+    def test_drop_smallest_does_not_preserve_moments(self):
+        from misfp.merge import RULE_PRESERVES_MOMENTS
+        self.assertFalse(RULE_PRESERVES_MOMENTS["drop_smallest"])
+        cm = _blobs(6, 3, 5)
+        out = greedy_merge_to_cap(cm, 3, select="drop_smallest")
+        self.assertEqual(out.R, 3)
+        self.assertAlmostEqual(out.total / cm.total, 1.0, delta=1e-12)  # mass kept, shape changed
+        self.assertGreater(float((out.mixture_mean() - cm.mixture_mean()).abs().max()), 1e-3)
+        self.assertGreater(float((out.mixture_variance() - cm.mixture_variance()).abs().max()), 1e-3)
+        # it kept exactly the three largest-count components (means untouched, counts rescaled)
+        top = cm.canonical()
+        torch.testing.assert_close(out.means, top.means[:3])
+        torch.testing.assert_close(out.variances, top.variances[:3])
+        torch.testing.assert_close(out.weights, top.counts[:3] / top.counts[:3].sum())
+
+    def test_delta_and_kl_greedy_are_permutation_invariant_byte_identical(self):
+        d = 4
+        for rule in ("delta_greedy", "kl_greedy", "drop_smallest"):
+            for seed in range(5):
+                base = {c: _blobs(8, d, 100 * seed + c) for c in range(3)}
+                base = {c: ClassMixture(c, m.counts, m.means, m.variances) for c, m in base.items()}
+                ref = None
+                for p in range(6):
+                    cl = {c: _permuted(m, 1000 * p + c) for c, m in base.items()}
+                    out, _ = compress_classes(cl, 3, rule=rule)
+                    blob = _bytes_of(out, d)
+                    ref = ref or blob
+                    self.assertEqual(blob, ref, f"{rule} depends on component order")
+                # also under a byte budget
+                per = component_nbytes(d, "float32")
+                nb = lambda cl: 100 + sum(CLASS_OVERHEAD_BYTES + m.R * per for m in cl.values())  # noqa: E731
+                ref = None
+                for p in range(4):
+                    cl = {c: _permuted(m, 77 * p + c) for c, m in base.items()}
+                    out, _ = compress_classes(cl, None, nb(base) - 7 * per, nb, per, rule=rule)
+                    blob = _bytes_of(out, d)
+                    ref = ref or blob
+                    self.assertEqual(blob, ref, f"{rule} (budget) depends on component order")
+
+    def test_exhaustive_j_is_permutation_invariant(self):
+        cm = _blobs(6, 3, 9)
+        outs = {_bytes_of({0: exhaustive_merge(_permuted(cm, s), 3, "j")[0]}, 3) for s in range(5)}
+        self.assertEqual(len(outs), 1)
+
+    def test_random_reproducible_for_fixed_seed_and_differs_across_seeds(self):
+        cm = _blobs(8, 3, 4)
+        outs = {}
+        for seed in range(12):
+            a = greedy_merge_to_cap(cm, 3, select="random", gen=make_generator("r", seed))
+            b = greedy_merge_to_cap(cm, 3, select="random", gen=make_generator("r", seed))
+            self.assertEqual(_bytes_of({0: a}, 3), _bytes_of({0: b}, 3))
+            outs[seed] = _bytes_of({0: a}, 3)
+        self.assertGreater(len(set(outs.values())), 1)
+        with self.assertRaises(ValueError):
+            greedy_merge_to_cap(cm, 3, select="random")  # a generator is mandatory
+
+    def test_runnalls_bound_basics(self):
+        from misfp.merge import class_var_floor, runnalls_costs
+        cm = ClassMixture(0, torch.tensor([3.0, 3.0, 5.0]),
+                          torch.tensor([[0.0, 0.0], [0.0, 0.0], [6.0, 0.0]], dtype=D),
+                          torch.tensor([[1.0, 1.0], [1.0, 1.0], [1.0, 1.0]], dtype=D))
+        B = runnalls_costs(cm)
+        self.assertAlmostEqual(float(B[0, 1]), 0.0, places=12)  # identical components
+        self.assertGreater(float(B[0, 2]), 1.0)
+        # hand value for B(0,2): pooled var dim0 = 1 + w0 w2 * 36 with w=(3/8, 5/8)
+        v0 = 1 + (3 / 8) * (5 / 8) * 36
+        import math
+        want = 0.5 * 8 * math.log(v0)  # dim1 is unchanged (var 1 -> log 1 = 0); the singles log 1 = 0
+        self.assertAlmostEqual(float(B[0, 2]), want, places=10)
+        self.assertGreater(class_var_floor(cm), 0)
+
+    def test_floor_constants_match_fit_defaults(self):
+        from misfp.merge import VAR_ABS_FLOOR, VAR_REL_FLOOR
+        cfg = FitConfig()
+        self.assertEqual(VAR_REL_FLOOR, cfg.nll_rel_var_floor)
+        self.assertEqual(VAR_ABS_FLOOR, cfg.nll_abs_var_floor)
+
+    def test_traced_partition_agrees_with_cap_merge_and_tracks_membership(self):
+        from misfp.merge import merge_to_cap_traced
+        cm = _blobs(8, 3, 2)
+        for rule in self.RULES:
+            gen = lambda: make_generator("tr", rule)  # noqa: E731
+            out, groups, dropped = merge_to_cap_traced(cm, 3, rule, gen())
+            ref = greedy_merge_to_cap(cm, 3, select=rule, gen=gen())
+            self.assertEqual(_bytes_of({0: out}, 3), _bytes_of({0: ref}, 3))
+            self.assertEqual(sorted(i for g in groups for i in g), list(range(8)))
+            self.assertEqual(dropped, [])
+            torch.testing.assert_close(pool_groups(cm, groups).means, out.means, rtol=1e-9, atol=1e-12)
+
+    def test_exhaustive_is_no_worse_than_greedy_and_guarded(self):
+        from misfp.merge import merge_to_cap_traced, partition_cost_j
+        for seed in range(4):
+            cm = _blobs(7, 3, seed)
+            _, g_delta, _ = merge_to_cap_traced(cm, 3, "delta_greedy")
+            out, g_ex, info = exhaustive_merge(cm, 3, "j")
+            self.assertLessEqual(partition_cost_j(cm, g_ex), partition_cost_j(cm, g_delta) + 1e-9)
+            self.assertAlmostEqual(info["J"], partition_cost_j(cm, g_ex), places=8)
+            self.assertEqual(info["n_partitions"], 301)  # Stirling S(7,3)
+        with self.assertRaises(ValueError):
+            exhaustive_merge(_blobs(11, 2, 0), 3, "j")
+        with self.assertRaises(ValueError):
+            compress_classes({0: _blobs(4, 2, 0)}, 2, rule="exhaustive")
+
+    def test_exhaustive_kl_finds_the_mc_optimum_by_brute_force(self):
+        from misfp.merge import _set_partitions, class_var_floor
+        cm = _blobs(5, 2, 6).canonical()
+        gen = make_generator("ex")
+        X, _ = sample_mixture(cm, 3000, gen)
+        fl = class_var_floor(cm)
+        logp = mixture_log_prob(X, cm, fl)
+        out, groups, info = exhaustive_merge(cm, 2, "kl", samples=(X, logp), var_floor=fl)
+        best = None
+        for a in _set_partitions(5, 2):
+            gr = [[r for r in range(5) if a[r] == b] for b in range(2)]
+            q = pool_groups(cm, gr)
+            kl = float((logp - mixture_log_prob(X, q, fl)).mean())
+            best = kl if best is None else min(best, kl)
+        self.assertAlmostEqual(info["score"], best, places=8)
 
 
 if __name__ == "__main__":
