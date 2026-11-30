@@ -602,5 +602,71 @@ class MergeRuleAblation(unittest.TestCase):
         self.assertAlmostEqual(info["score"], best, places=8)
 
 
+class MergeRuleConfigAndJournalIdentity(unittest.TestCase):
+    JOURNAL_COMMIT = "ac91f76"  # journal_v1 code (identical misfp/ + MiSFP hierarchy to the recorded head 2c0a47ff)
+
+    def test_config_semantics(self):
+        base = get_misfp_config({"misfp_variant": "k4"})
+        self.assertEqual(base["misfp_merge_rule"], "kl_greedy")      # the paper's method
+        self.assertEqual(base["misfp_merge_pooling"], "moment")
+        d = get_misfp_config({"misfp_variant": "k4", "misfp_merge_rule": "delta_greedy"})
+        self.assertEqual((d["misfp_merge_rule"], d["misfp_merge_pooling"]), ("delta_greedy", "moment"))
+        # legacy values keep their old meaning: pooling rule, with the old delta-greedy selection
+        leg = get_misfp_config({"misfp_variant": "k4", "misfp_merge_rule": "barycenter"})
+        self.assertEqual((leg["misfp_merge_rule"], leg["misfp_merge_pooling"]), ("delta_greedy", "barycenter"))
+        for bad in ("exhaustive", "nonsense"):
+            with self.assertRaises(ValueError):
+                get_misfp_config({"misfp_variant": "k4", "misfp_merge_rule": bad})
+
+    def _load_journal_package(self):
+        import subprocess
+        import tempfile
+        tmp = tempfile.mkdtemp()
+        repo = os.path.abspath(os.path.join(ROOT, ".."))
+        try:
+            subprocess.run(f"git -C '{repo}' archive {self.JOURNAL_COMMIT} Sources/misfp | tar -x -C '{tmp}'",
+                           shell=True, check=True, capture_output=True)
+        except Exception as e:  # pragma: no cover
+            self.skipTest(f"cannot extract {self.JOURNAL_COMMIT}: {e}")
+        os.rename(os.path.join(tmp, "Sources", "misfp"), os.path.join(tmp, "misfp_journal"))
+        spec = importlib.util.spec_from_file_location(
+            "misfp_journal", os.path.join(tmp, "misfp_journal", "__init__.py"),
+            submodule_search_locations=[os.path.join(tmp, "misfp_journal")])
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["misfp_journal"] = mod
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_delta_greedy_packets_equal_journal_v1_code_byte_for_byte(self):
+        old = self._load_journal_package()
+        sys.path.insert(0, os.path.dirname(__file__))
+        import _golden_delta_fixtures as gf
+        n_cmp = 0
+        for d, classes in gf.fixtures():
+            per = component_nbytes(d, "float32")
+            hlen = len(gf._packet(d, classes).header_bytes())
+
+            def nbytes(cl, hlen=hlen, per=per):
+                return 8 + hlen + sum(CLASS_OVERHEAD_BYTES + cm.R * per for cm in cl.values())
+
+            old_classes = {c: old.ClassMixture(c, cm.counts, cm.means, cm.variances) for c, cm in classes.items()}
+            full = nbytes(classes)
+            cases = [(cap, None) for cap in (None, 4, 2, 1)] + [(None, int(f * full)) for f in (0.8, 0.5, 0.3)]
+            for cap, budget in cases:
+                for prec in ("float32", "float16"):
+                    kw = dict(budget_bytes=budget, nbytes_fn=nbytes if budget else None, component_bytes=per if budget else 0)
+                    new_out, _ = compress_classes(classes, cap, rule="delta_greedy", **kw)
+                    old_out, _ = old.compress_classes(old_classes, cap, **kw)
+
+                    def blob(mod, out):
+                        pk = mod.MixturePacket(mod.FeatureSpace("client_to_edge", d, (d,), "client_to_edge/local"),
+                                               "src", 1, out, prec)
+                        return mod.serialize_packet(pk)
+                    self.assertEqual(blob(sys.modules["misfp"], new_out), blob(old, old_out),
+                                     f"delta_greedy differs from {self.JOURNAL_COMMIT} (cap={cap}, budget={budget}, {prec})")
+                    n_cmp += 1
+        self.assertGreater(n_cmp, 40)
+
+
 if __name__ == "__main__":
     unittest.main()

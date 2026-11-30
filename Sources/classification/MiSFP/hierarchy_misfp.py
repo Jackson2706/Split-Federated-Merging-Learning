@@ -103,7 +103,8 @@ class MiSFPHierarchicalFL(HierarchicalFL):
             nll_abs_var_floor=float(misfp_cfg["misfp_nll_abs_var_floor"]),
         )
         self.var_floor = float(misfp_cfg["misfp_sample_var_floor"])
-        self.merge_rule = str(misfp_cfg.get("misfp_merge_rule", "moment"))
+        self.merge_pooling = str(misfp_cfg.get("misfp_merge_pooling", "moment"))   # how a pair is pooled
+        self.merge_rule = str(misfp_cfg.get("misfp_merge_rule", "kl_greedy"))     # which components are merged
         # Offline merge-rule study: write-only dump of client features / pooled edge mixtures.
         self._dump_dir = misfp_cfg.get("misfp_dump_dir")
         _dr = misfp_cfg.get("misfp_dump_rounds") or []
@@ -220,7 +221,11 @@ class MiSFPHierarchicalFL(HierarchicalFL):
         k1 = 8 + header_len + len(classes) * (CLASS_OVERHEAD_BYTES + component_nbytes(dim, "float32"))
         return int(val * k1)
 
-    def _compress_packet(self, packet: MixturePacket, cap, budget_spec):
+    def _merge_gen(self, site):
+        """Seeded generator for the 'random' merge rule only (None otherwise)."""
+        return make_generator(self.seed, "merge", self._current_round, site) if self.merge_rule == "random" else None
+
+    def _compress_packet(self, packet: MixturePacket, cap, budget_spec, site):
         dim = packet.space.dim
         per = component_nbytes(dim, packet.precision)
         hlen = len(packet.header_bytes())
@@ -232,7 +237,8 @@ class MiSFPHierarchicalFL(HierarchicalFL):
 
         budget = self._budget_bytes(budget_spec, packet.classes, hlen, dim)
         classes, rep = compress_classes(packet.classes, cap, budget, nbytes, per,
-                                        merge_rule=self.merge_rule)
+                                        merge_rule=self.merge_pooling, rule=self.merge_rule,
+                                        gen=self._merge_gen(site))
         if rep.status == "infeasible":
             self.totals["infeasible_budget_events"] += 1
             msg = (f"[MiSFP] infeasible budget for {packet.source}: need {rep.bytes_after} B "
@@ -341,7 +347,7 @@ class MiSFPHierarchicalFL(HierarchicalFL):
         packet = MixturePacket(self._space("client_to_edge", Xf.shape[1], shape),
                                f"client_{int(cid)}", self._current_round, classes, self.precision,
                                shared_cov=shared, shared_dof=dof if shared is not None else 0.0)
-        packet, rep = self._compress_packet(packet, None, self.mcfg["_client_budget"])
+        packet, rep = self._compress_packet(packet, None, self.mcfg["_client_budget"], f"client_{int(cid)}")
         rep["client"] = int(cid)
         self._round["client_compress"].append(rep)
         self.totals["time_client_compress_s"] += time.perf_counter() - t0
@@ -563,7 +569,8 @@ class MiSFPHierarchicalFL(HierarchicalFL):
         cap = self.mcfg["misfp_edge_pool_cap"]
         safety = self.mcfg["misfp_edge_pool_safety_cap"]
         cap = safety if cap is None else min(int(cap), int(safety))
-        pooled, rep_in = compress_classes(pooled, cap, merge_rule=self.merge_rule)
+        pooled, rep_in = compress_classes(pooled, cap, merge_rule=self.merge_pooling, rule=self.merge_rule,
+                                          gen=self._merge_gen(f"edge_in_{int(eid)}"))
         log["input"] = rep_in.summary(pooled)
         self.totals["time_edge_merge_s"] += time.perf_counter() - t0
         space_in = packets[0].space
@@ -646,7 +653,7 @@ class MiSFPHierarchicalFL(HierarchicalFL):
                                self._current_round, out_classes, self.precision,
                                shared_cov=shared_out, shared_dof=dof_out)
         packet, rep_out = self._compress_packet(packet, self.mcfg["misfp_edge_out_cap"],
-                                                self.mcfg["_edge_budget"])
+                                                self.mcfg["_edge_budget"], f"edge_out_{int(eid)}")
         log["output"] = rep_out
         self.totals["time_edge_merge_s"] += time.perf_counter() - t0
         self._round["edge"].append(log)
@@ -666,7 +673,8 @@ class MiSFPHierarchicalFL(HierarchicalFL):
         t0 = time.perf_counter()
         pooled = pool_packets(packets)
         pooled, rep = compress_classes(pooled, self.mcfg["misfp_cloud_pool_cap"],
-                                       merge_rule=self.merge_rule)
+                                       merge_rule=self.merge_pooling, rule=self.merge_rule,
+                                       gen=self._merge_gen("cloud"))
         self.totals["time_cloud_merge_s"] += time.perf_counter() - t0
         t0 = time.perf_counter()
         chol_out = None

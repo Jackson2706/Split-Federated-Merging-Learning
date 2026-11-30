@@ -58,7 +58,8 @@ MISFP_DEFAULTS: Dict[str, Any] = {
     "misfp_edge_budget": None,  # same grammar, edge->cloud packet
     "misfp_on_infeasible": "warn",  # warn | raise
     # --- synthesis ---
-    "misfp_merge_rule": "moment",  # moment (exact moment pooling) | barycenter (W2 barycentre merge)
+    "misfp_merge_rule": "kl_greedy",  # WHICH components to merge: kl_greedy (MiSFP) | delta_greedy | random | drop_smallest
+    "misfp_merge_pooling": "moment",  # HOW a pair is pooled: moment (exact) | barycenter (W2 barycentre)
     "misfp_shared_cov": False,  # send/pool a class-shared within-class covariance; sample correlated
     "misfp_corr_shrink": 0.1,  # minimum shrinkage of the shared correlation toward identity
     # --- representation compatibility ---
@@ -152,8 +153,16 @@ def get_misfp_config(config: Dict[str, Any], ehsfp_cfg: Dict[str, Any] = None) -
         raise ValueError("misfp_precision must be float32|float16")
     if cfg["misfp_extraction"] not in ("local", "shared_snapshot"):
         raise ValueError("misfp_extraction must be local|shared_snapshot")
-    if cfg["misfp_merge_rule"] not in ("moment", "barycenter"):
-        raise ValueError("misfp_merge_rule must be moment|barycenter")
+    if cfg["misfp_merge_rule"] in ("moment", "barycenter"):
+        # Legacy meaning (pre merge-rule ablation): the key selected the POOLING rule and the
+        # selection was always delta-greedy. Keep old configs/tuners reproducible.
+        cfg["misfp_merge_pooling"] = cfg["misfp_merge_rule"]
+        cfg["misfp_merge_rule"] = "delta_greedy"
+    if cfg["misfp_merge_rule"] not in ("kl_greedy", "delta_greedy", "random", "drop_smallest"):
+        raise ValueError("misfp_merge_rule must be kl_greedy|delta_greedy|random|drop_smallest "
+                         "(legacy moment|barycenter are read as misfp_merge_pooling)")
+    if cfg["misfp_merge_pooling"] not in ("moment", "barycenter"):
+        raise ValueError("misfp_merge_pooling must be moment|barycenter")
     cfg["misfp_shared_cov"] = bool(cfg["misfp_shared_cov"])
     if not 0.0 <= float(cfg["misfp_corr_shrink"]) <= 1.0:
         raise ValueError("misfp_corr_shrink must be in [0, 1]")
