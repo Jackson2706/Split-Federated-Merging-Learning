@@ -99,10 +99,11 @@ def build(root):
     # ---- Part B selection bias
     for tag, kind in (("Syn", "synthetic"), ("Real", "real")):
         x = sb["shift_" + kind] if sb else None
-        a("MASelBiasOpt" + tag, x["mean_shift_nats"] if x else None, ".2f")
-        a("MASelBiasOptLo" + tag, x["shift_ci95"][0] if x else None, ".2f")
-        a("MASelBiasOptHi" + tag, x["shift_ci95"][1] if x else None, ".2f")
-        a("MASelBiasRel" + tag, 100 * x["mean_shift_relative"] if x else None, ".1f")
+        f_ = ".4f" if tag == "Syn" else ".3f"   # the synthetic shift is ~5e-4 nats
+        a("MASelBiasOpt" + tag, x["mean_shift_nats"] if x else None, f_)
+        a("MASelBiasOptLo" + tag, x["shift_ci95"][0] if x else None, f_)
+        a("MASelBiasOptHi" + tag, x["shift_ci95"][1] if x else None, f_)
+        a("MASelBiasRel" + tag, 100 * x["mean_shift_relative"] if x else None, ".2f")
     if sb:
         ch = sorted({m for kind in ("synthetic", "real") for m, v in sb["ranking_" + kind].items() if v["changed_excluding_exhaustive_kl"]})
         a("MASelRankChanged", "no" if not ch else "yes")
@@ -240,7 +241,7 @@ $\kappa$-greedy reaches the $\mathrm{KL}$ optimum (within one paired Monte-Carlo
 $\Delta$-greedy reaches it in \MADeltaOptSyn\% (95\% CI \MADeltaOptLoSyn--\MADeltaOptHiSyn\%) and \MADeltaOptReal\%, with mean ratios \MADeltaRatioSyn{} and \MADeltaRatioReal{} (median \MADeltaMedianSyn{}, so its gap is concentrated in a tail of instances; \cref{fig:merge_ratio}).
 Neither rule is optimal: greedy search on $\Delta$ is also not optimal on its own objective (mean $J/J_{\mathrm{opt}}=\MADeltaJSyn$ synthetic), and exactly minimizing $J$ does not recover the $\mathrm{KL}$ optimum (\MAExhJOptSyn\% synthetic, \MAExhJOptReal\% real).
 Random pairs reach the optimum in \MARandOptSyn\% and \MARandOptReal\%, and drop-smallest in \MADropOptSyn\% and \MADropOptReal\% while breaking moment preservation.
-Ratios exclude the \MAnSynFigBExcl{} synthetic instances whose Monte-Carlo $\mathrm{KL}_{\mathrm{opt}}$ is at most $10^{-12}$ in absolute value (\MAnSynFigBExclNeg{} of them slightly negative, at most \MASynFigBExclMax{} in magnitude): there merging is free up to Monte-Carlo noise, which is why \cref{fig:merge_cdf} shows \MAnSynFigB{} of \MAnSyn{} synthetic instances (no real instance is excluded).
+Ratios exclude the \MAnSynFigBExcl{} synthetic instances whose Monte-Carlo $\mathrm{KL}_{\mathrm{opt}}$ is at most $10^{-12}$ in absolute value (\MAnSynFigBExclNeg{} of them negative, which is Monte-Carlo noise, with magnitude at most \MASynFigBExclMax{}): there merging is free up to Monte-Carlo noise, which is why \cref{fig:merge_cdf} shows \MAnSynFigB{} of \MAnSyn{} synthetic instances (no real instance is excluded).
 
 \noindent\textbf{Pair score versus mixture distance.}~For each candidate merge along the $\Delta$-greedy trajectory we measured the actual $\mathrm{KL}$ increase against the original mixture (\cref{tab:merge_spearman}).
 The per-decision Spearman correlation between $\Delta$ and the $\mathrm{KL}$ increase has median \MARhoSyn{} (IQR \MARhoLoSyn--\MARhoHiSyn) on synthetic and \MARhoReal{} (IQR \MARhoLoReal--\MARhoHiReal) on real mixtures.
