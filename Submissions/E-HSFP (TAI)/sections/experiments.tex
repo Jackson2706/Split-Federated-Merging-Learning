@@ -149,12 +149,12 @@ Table~\ref{tab:main_classification} reports \ehsfp{} mean accuracies of 68.13\%,
 \subsection{Empirical Drift and Coverage Diagnostics}
 \label{sec:drift_diagnostics}
 
-To directly evaluate the trade-off between coverage restoration and distributional drift formalized in Section~\ref{sec:formulation}, Table~\ref{tab:drift_coverage} reports round-averaged episode class coverage ($\kappa_e, \kappa_g$) and empirical 2-Wasserstein prototype drift ($\drift_e, \drift_g$, evaluated against complete fresh summaries $\mathcal P_t^*$ in simulation) at the edge and cloud tiers on CIFAR-100.
+To directly evaluate the trade-off between coverage restoration and distributional drift formalized in Section~\ref{sec:formulation}, Table~\ref{tab:drift_coverage} reports episode class coverage ($\kappa_e, \kappa_g$) and empirical 2-Wasserstein prototype drift ($\drift_e, \drift_g$, evaluated against complete fresh summaries $\mathcal P_t^*$ in simulation) at the edge and cloud tiers on CIFAR-100, averaged over the oracle rounds (every fifth round) of the first 60 rounds of each run, with three seeds per condition.
 
 \begin{table*}[t]
 \centering
 \footnotesize
-\caption{Empirical episode class coverage ($\kappa_e, \kappa_g$) and 2-Wasserstein prototype drift ($\drift_e, \drift_g$) at the edge and cloud tiers on CIFAR-100 (200 clients, $\rho_t=0.1$; mean $\pm$ standard deviation over five seeds).}
+\caption{Empirical episode class coverage ($\kappa_e, \kappa_g$) and 2-Wasserstein prototype drift ($\drift_e, \drift_g$) at the edge and cloud tiers on CIFAR-100 (200 clients, $\rho_t=0.1$), averaged over the first 60 rounds; mean $\pm$ standard deviation over three seeds.}
 \label{tab:drift_coverage}
 \begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}lcccc@{}}
 \toprule
@@ -172,10 +172,10 @@ No replay ($\memcap=0, \stale=0$)
 & \textcolor{red}{X.XX} {\scriptsize $\pm$ \textcolor{red}{X.XX}} \\
 
 Reference ($\memcap=20, \stale=0$)
-& \textcolor{red}{XX.X} {\scriptsize $\pm$ \textcolor{red}{X.X}}
-& \textcolor{red}{X.XX} {\scriptsize $\pm$ \textcolor{red}{X.XX}}
-& \textcolor{red}{XX.X} {\scriptsize $\pm$ \textcolor{red}{X.X}}
-& \textcolor{red}{X.XX} {\scriptsize $\pm$ \textcolor{red}{X.XX}} \\
+& 88.3 {\scriptsize $\pm$ 1.4}
+& 188.34 {\scriptsize $\pm$ 9.10}
+& 100.0 {\scriptsize $\pm$ 0.0}
+& 4.15 {\scriptsize $\pm$ 0.98} \\
 
 High masking ($\dropoutp_{\mathrm{train}}=0.5, \stale=0$)
 & \textcolor{red}{XX.X} {\scriptsize $\pm$ \textcolor{red}{X.X}}
