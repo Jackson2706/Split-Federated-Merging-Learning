@@ -1,0 +1,55 @@
+cap 200/1680 36s
+cap 400/1680 118s
+cap 600/1680 148s
+cap 800/1680 223s
+cap 1000/1680 279s
+cap 1200/1680 325s
+cap 1400/1680 408s
+cap 1600/1680 431s
+{
+  "n_instances_tested": 1680,
+  "n_instance_m_cases": 7726,
+  "perms_per_instance": 100,
+  "rules": [
+    "kl_greedy",
+    "delta_greedy"
+  ],
+  "precisions": [
+    "float32",
+    "float16"
+  ],
+  "cap_path": {
+    "checks": 3090400,
+    "mismatches": 0,
+    "by_rule_prec": {}
+  },
+  "n_overflow_float16_identity": 0,
+  "budget_path": {
+    "checks": 244800,
+    "mismatches": 0,
+    "by_rule_prec": {},
+    "n_groups": 204,
+    "budgets": [
+      0.8,
+      0.6,
+      0.4
+    ],
+    "n_cases": 1224,
+    "n_cases_with_cross_class_merges": 1220
+  },
+  "fresh_processes": {
+    "n_processes": 3,
+    "n_hashes_each": 33352,
+    "mismatches": 0
+  },
+  "device": {
+    "cuda_available": true,
+    "merge_device_in_pipeline": "cpu",
+    "why": "compress_classes only sees ClassMixture, whose __post_init__ moves counts/means/variances to CPU; hierarchy_misfp.py calls compress_classes on deserialised packets and fit output (CPU)",
+    "cuda_input_checks": 33352,
+    "cuda_input_mismatches": 0
+  },
+  "total_mismatches": 0,
+  "wall_s": 1304.5446152687073,
+  "first_failures": []
+}

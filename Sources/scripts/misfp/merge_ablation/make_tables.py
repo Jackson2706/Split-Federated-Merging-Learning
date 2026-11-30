@@ -26,9 +26,12 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..")))
 
 RULES = ["delta_greedy", "kl_greedy", "random", "drop_smallest", "exhaustive_kl", "exhaustive_j"]
-LABEL = {"delta_greedy": r"$\Delta$-greedy (current)", "kl_greedy": "KL-greedy (Runnalls)",
+LABEL = {"delta_greedy": r"$\Delta$-greedy", "kl_greedy": r"$\kappa$-greedy (MiSFP)",
          "random": "random", "drop_smallest": "drop smallest",
-         "exhaustive_kl": "exhaustive (KL)", "exhaustive_j": r"exhaustive ($J$)"}
+         "exhaustive_kl": r"exhaustive ($\mathrm{KL}$)", "exhaustive_j": r"exhaustive ($J$)"}
+# legend names for figures (no code identifiers)
+FIGLABEL = {"delta_greedy": r"$\Delta$-greedy", "kl_greedy": r"$\kappa$-greedy (MiSFP)", "random": "random (mean of 20 seeds)",
+            "drop_smallest": "drop smallest", "exhaustive_j": r"exhaustive ($J$)"}
 PLAIN = {"delta_greedy": "delta_greedy", "kl_greedy": "kl_greedy", "random": "random",
          "drop_smallest": "drop_smallest", "exhaustive_kl": "exhaustive-KL", "exhaustive_j": "exhaustive-J"}
 COLOR = {"delta_greedy": "#0072B2", "kl_greedy": "#009E73", "random": "#999999",
@@ -224,7 +227,7 @@ def spearman_table(pairs_by_kind):
 
 
 def spearman_tex(df, path):
-    lines = [r"\begin{tabular}{llrrrrrr}", r"\toprule",
+    lines = [r"\begin{tabular}{llrrrrr}", r"\toprule",
              r"Data & Candidate merges & decisions & median $\rho(\Delta, \Delta\mathrm{KL})$ & IQR & "
              r"median $\rho(B, \Delta\mathrm{KL})$ & top-1 $\Delta$ / $B$ / chance \\", r"\midrule"]
     for _, r in df.iterrows():
@@ -249,17 +252,17 @@ def fig_b(aggs, path):
             ax.text(0.5, 0.5, "missing (run not available)", ha="center", va="center", transform=ax.transAxes)
             continue
         a = agg[(agg.m >= 2) & agg.ratio.notna()]
-        n = a.inst.nunique() and len(a[a.rule == "delta_greedy"])
+        n = len(a[a.rule == "delta_greedy"])
         for rule in ("exhaustive_j", "delta_greedy", "kl_greedy", "random", "drop_smallest"):
             v = np.sort(a[a.rule == rule].ratio.to_numpy())
             if not len(v):
                 continue
             y = np.arange(1, len(v) + 1) / len(v)
             ax.step(np.maximum(v, 1.0), y, where="post", color=COLOR[rule], lw=1.8 if rule == "delta_greedy" else 1.4,
-                    label=PLAIN[rule] + (" (mean of 20 seeds)" if rule == "random" else ""))
+                    label=FIGLABEL[rule])
         ax.set_xscale("log")
         ax.set_xlim(1.0, 1e3)  # display cap; the table reports the full tails
-        ax.set_xlabel("KL(rule) / KL(exhaustive-KL optimum), m >= 2 (n=%d); axis capped at 1e3" % n, fontsize=8.5)
+        ax.set_xlabel(r"$\mathrm{KL}(\mathrm{rule}) / \mathrm{KL}(\mathrm{optimum})$", fontsize=9)
         ax.set_ylabel("fraction of instances")
         ax.set_ylim(0, 1.01)
         ax.grid(alpha=0.25)
@@ -276,21 +279,13 @@ def fig_c(syn, real, path):
     import matplotlib.pyplot as plt
     from matplotlib.colors import LogNorm
     cols = [("separated", syn), ("overlapping", syn), ("imbalanced", syn), ("real", real)]
-    rows = [("delta_greedy", "ratio", "delta_greedy: mean KL/KL_opt (scale capped at 3)"),
-            ("delta_greedy", "reach", "delta_greedy: % at KL optimum"),
-            ("kl_greedy", "ratio", "kl_greedy: mean KL/KL_opt (scale capped at 3)")]
+    rows = [("delta_greedy", "ratio", r"$\Delta$-greedy: mean KL/KL$_{opt}$"),
+            ("delta_greedy", "reach", r"$\Delta$-greedy: % at KL optimum"),
+            ("kl_greedy", "ratio", r"$\kappa$-greedy: mean KL/KL$_{opt}$")]
     Rs, Ms = list(range(3, 11)), list(range(1, 10))
-    fig, axes = plt.subplots(3, 4, figsize=(13, 8.2), constrained_layout=True)
-    allratio = []
-    for rule, col, _ in rows:
-        if col != "ratio":
-            continue
-        for reg, agg in cols:
-            if agg is not None:
-                s = agg[(agg.rule == rule) & (agg.regime == reg)] if reg != "real" else agg[(agg.rule == rule)]
-                allratio += list(s.ratio.dropna())
-    vmax = max([1.05] + [np.nanmean(allratio)] if allratio else [1.05])
-    vmax = max(vmax, 1.5)
+    MIN_N = 10
+    fig, axes = plt.subplots(3, 4, figsize=(14, 8.6), constrained_layout=True)
+    ims = {}
     for i, (rule, col, rtitle) in enumerate(rows):
         for j, (reg, agg) in enumerate(cols):
             ax = axes[i, j]
@@ -300,32 +295,41 @@ def fig_c(syn, real, path):
                 ax.text(0.5, 0.5, "missing", ha="center", va="center", transform=ax.transAxes)
                 ax.set_axis_off()
                 continue
-            s = agg[(agg.rule == rule)]
-            s = s[s.regime == reg] if reg != "real" else s
-            M = np.full((len(Rs), len(Ms)), np.nan)
+            s_ = agg[(agg.rule == rule)]
+            s_ = s_[s_.regime == reg] if reg != "real" else s_
+            V = np.full((len(Rs), len(Ms)), np.nan)
+            N = np.zeros((len(Rs), len(Ms)), dtype=int)
             for ri, R in enumerate(Rs):
                 for mi, m in enumerate(Ms):
-                    c = s[(s.R == R) & (s.m == m)]
-                    if len(c):
-                        M[ri, mi] = c[col].mean() if col == "reach" else np.nanmean(c.ratio)
-                        if col == "reach":
-                            M[ri, mi] *= 100
-            if col == "ratio":
-                im = ax.imshow(M, origin="lower", aspect="auto", cmap="magma_r",
-                               norm=LogNorm(vmin=1.0, vmax=3.0))  # shared scale, cells above 3 saturate
-            else:
-                im = ax.imshow(M, origin="lower", aspect="auto", cmap="viridis", vmin=0, vmax=100)
+                    c = s_[(s_.R == R) & (s_.m == m)]
+                    N[ri, mi] = len(c)
+                    if len(c) >= MIN_N:
+                        V[ri, mi] = 100 * c.reach.mean() if col == "reach" else np.nanmean(c.ratio)
+            cmap = matplotlib.colormaps["magma_r" if col == "ratio" else "viridis"].copy()
+            cmap.set_bad("#d9d9d9")  # n < MIN_N or no instances: grey
+            norm = LogNorm(vmin=1.0, vmax=3.0) if col == "ratio" else matplotlib.colors.Normalize(0, 100)
+            im = ax.imshow(np.ma.masked_invalid(V), origin="lower", aspect="auto", cmap=cmap, norm=norm)
+            ims[(i, j)] = im
             for ri in range(len(Rs)):
                 for mi in range(len(Ms)):
-                    if np.isfinite(M[ri, mi]):
-                        ax.text(mi, ri, ("%.0f" % M[ri, mi]) if col == "reach" else ("%.2f" % M[ri, mi]),
-                                ha="center", va="center", fontsize=6.5, color="#222" if col == "ratio" and M[ri, mi] < 1.5 else "white" if col == "reach" and M[ri, mi] < 50 else "#222")
+                    if N[ri, mi] > 0:
+                        v = V[ri, mi]
+                        txt = ("n=%d" % N[ri, mi]) if not np.isfinite(v) else (
+                            ("%.0f" % v if col == "reach" else "%.2f" % v) + "\nn=%d" % N[ri, mi])
+                        dark = np.isfinite(v) and ((col == "reach" and v < 55) or (col == "ratio" and v > 1.9))
+                        ax.text(mi, ri, txt, ha="center", va="center", fontsize=5.5, color="white" if dark else "#222")
             ax.set_xticks(range(len(Ms)), [str(m) for m in Ms], fontsize=7)
             ax.set_yticks(range(len(Rs)), [str(R) for R in Rs], fontsize=7)
             if j == 0:
-                ax.set_ylabel(rtitle + "\nR (components)", fontsize=8)
+                ax.set_ylabel(rtitle + "\n$R$ (components)", fontsize=8)
             if i == 2:
-                ax.set_xlabel("m (target components)", fontsize=8)
+                ax.set_xlabel("$m$ (target components)", fontsize=8)
+        # one colour bar per row, attached to the last non-missing panel of the row
+        last = max([j for j in range(4) if (i, j) in ims], default=None)
+        if last is not None:
+            cb = fig.colorbar(ims[(i, last)], ax=axes[i, :].tolist(), shrink=0.9, pad=0.01)
+            cb.ax.tick_params(labelsize=7)
+            cb.set_label("%" if rows[i][1] == "reach" else "ratio (capped at 3)", fontsize=7)
     fig.savefig(path)
     plt.close(fig)
 
@@ -451,6 +455,11 @@ def main():
                            st, kind == "real"))
             numbers["%s_%s" % (kind, "m>=%d" % mmin)] = {k: v for k, v in st.items()}
         numbers["%s_n_mixtures" % kind] = int(agg.inst.nunique())
+        oo = res[(res.rule == "exhaustive_kl") & (res.m >= 2)]
+        numbers["%s_ratio_excluded" % kind] = {
+            "n_m_ge_2": int(len(oo)), "n_excluded_kl_opt_le_1e-12": int((oo.kl <= 1e-12).sum()),
+            "n_plotted_figB": int((oo.kl > 1e-12).sum()), "max_abs_kl_opt_of_excluded": float(oo[oo.kl <= 1e-12].kl.abs().max()) if (oo.kl <= 1e-12).any() else 0.0,
+            "n_excluded_negative_kl_opt": int((oo.kl < 0).sum())}
         numbers["%s_n_instances_m>=1" % kind] = int(len(agg[agg.rule == "delta_greedy"]))
         # percentile rank of delta within the random distribution (m>=2)
         rk = rank.merge(agg[agg.rule == "delta_greedy"][["inst", "m"]], on=["inst", "m"])
@@ -477,7 +486,11 @@ def main():
                                          "n_with_nll": int(res[res.rule == "delta_greedy"].nll.notna().sum())}
     os.makedirs(root, exist_ok=True)
     if blocks:
-        table_a(blocks, os.path.join(root, "table_A.tex"), os.path.join(root, "table_A.csv"))
+        table_a(blocks, os.path.join(root, "table_A_all.tex"), os.path.join(root, "table_A.csv"))      # every block
+        table_a([b for b in blocks if "m >= 2" in b[0]], os.path.join(root, "table_A.tex"), os.path.join(root, "_tmp_A_main.csv"))
+        table_a([b for b in blocks if "all m" in b[0]], os.path.join(root, "table_A_allm.tex"), os.path.join(root, "_tmp_A_allm.csv"))
+        for tmp in ("_tmp_A_main.csv", "_tmp_A_allm.csv"):
+            os.remove(os.path.join(root, tmp))
     pk = {k: data[k]["pairs"] for k in ("synthetic", "real") if data[k] is not None}
     if pk:
         sp = spearman_table(pk)
