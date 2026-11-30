@@ -23,7 +23,7 @@ SRC = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
 ROOT = os.path.join(SRC, "results", "misfp", "merge_ablation", "e2e")
 CFG = "configs/classification/misfp/cifar100_misfp_k4_resnet50_5_10.yaml"
 BASE_SETS = ["partition=dirichlet", "dirichlet_alpha=0.1"]
-SETTINGS = {"S1": [], "S2": ["misfp_client_budget=match_k1_fp32:2.0"], "S3": ["misfp_edge_out_cap=2"]}
+SETTINGS = {"S1": [], "S2": ["misfp_edge_pool_cap=2"], "S3": ["misfp_edge_out_cap=2"]}
 ROUNDS = 200
 
 

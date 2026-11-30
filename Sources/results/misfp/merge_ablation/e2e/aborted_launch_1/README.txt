@@ -1,0 +1,1 @@
+NOTE: first launch aborted at start: queue_lane.sh re-sourced journal_v1/queue/lane_env.sh (ROUNDS=60, OUT_ROOT=/workspace/...). No training ran; 10 runs were marked failed within seconds. Kept as evidence.

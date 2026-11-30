@@ -29,7 +29,7 @@ import build_queue_e2e as bq  # noqa: E402
 
 RULE_LABEL = {"kl_greedy": r"$\kappa$-greedy (MiSFP)", "delta_greedy": r"$\Delta$-greedy",
               "random": "random", "drop_smallest": "drop smallest"}
-SETTING_LABEL = {"S1": "S1: default caps", "S2": "S2: client budget 2.0", "S3": "S3: edge-out cap 2"}
+SETTING_LABEL = {"S1": "S1: default caps", "S2": "S2: edge-input cap 2", "S3": "S3: edge-out cap 2"}
 ORDER = ["kl_greedy", "delta_greedy", "random", "drop_smallest"]
 
 

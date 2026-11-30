@@ -196,7 +196,7 @@ def e2e_paragraph(e2e):
     if not e2e or not e2e["n_ok"]:
         return ("End-to-end results are not yet available (\\MAEtoENOk{} of \\MAEtoENQueued{} runs finished); no end-to-end claim is made.")
     names = {"S1": "SOne", "S2": "STwo", "S3": "SThree"}
-    label = {"S1": "S1 (default caps)", "S2": "S2 (client budget 2.0)", "S3": "S3 (edge-output cap 2)"}
+    label = {"S1": "S1 (default caps)", "S2": "S2 (edge-input cap 2)", "S3": "S3 (edge-output cap 2)"}
     parts = []
     for st, nm in names.items():
         pr = e2e["paired"].get("%s|delta_greedy" % st)
