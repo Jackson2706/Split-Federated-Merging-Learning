@@ -6,7 +6,7 @@ Branch `merge-ablation`. Everything below is computed from files in this folder 
 
 1. The compression function (`compress_classes`/`greedy_merge_to_cap`) is deterministic for kappa-greedy and delta-greedy as tested: 0 mismatches in 3,090,400 permutation comparisons on the cap path (100 permutations of 7726 mixture-m cases, float32 and float16) and 244,800 on the byte-budget path (1220 of 1224 cases merged across classes), none across 3 fresh processes or for CUDA-tensor inputs; merging itself always runs on the CPU, and this says nothing about the training pipeline.
 2. Selecting the exhaustive optimum on the scoring samples biases it very little: on 3 independent sample sets the mean optimal KL moves by +0.0005 nats (0.10%) on synthetic and +0.042 nats (0.14%, 95% CI 0.004 to 0.081) on real instances, and no ranking of the rules (by mean KL, mean ratio or % at optimum) changes.
-3. No end-to-end comparison exists yet (0 of 32 queued runs finished): the 3-round smoke gate showed that S2 (client budget 2.0) performs no client merges at all, so the queue was not started and no accuracy claim is made.
+3. End-to-end results: 6 of 32 runs finished; see Table XIII and e2e_summary.json.
 4. In the smoke runs merging happens only at the edge output at default caps (S1: roughly 0.3 merges per class per round) and about 0.9-1.0 merges per class per round with edge-output cap 2 (S3); clients hold under 1.6 components per class on average, so client-side merging cannot exceed about 0.5 merges per class.
 5. Nothing measured here contradicts the paper's choice of kappa-greedy offline (it reaches the KL optimum more often than delta-greedy), but two statements need care: delta-greedy is better only on its own objective J (and marginally faster) and not on any KL measure, and merging improves held-out NLL relative to the unmerged mixture, so KL fidelity is not generalization; the end-to-end effect is untested.
 
@@ -18,12 +18,12 @@ Queued runs: 32 (P1 20, P2 6, P3 6). Missing runs are not imputed.
 |---|---|---|---|---|---|---|---|---|---|
 | S1 | kl_greedy | 0/3 | missing | missing | missing | missing | missing | missing | missing |
 | S1 | delta_greedy | 0/3 | missing | missing | missing | missing | missing | missing | missing |
-| S2 | kl_greedy | 0/5 | missing | missing | missing | missing | missing | missing | missing |
-| S2 | delta_greedy | 0/5 | missing | missing | missing | missing | missing | missing | missing |
+| S2 | kl_greedy | 2/5 | 18.62 | 17.21 | (see e2e_summary.json) | 4688 | 403.1 | 305 | 6.6 |
+| S2 | delta_greedy | 2/5 | 18.69 | 17.20 | (see e2e_summary.json) | 4688 | 403.1 | 305 | 6.6 |
 | S2 | random | 0/3 | missing | missing | missing | missing | missing | missing | missing |
 | S2 | drop_smallest | 0/3 | missing | missing | missing | missing | missing | missing | missing |
-| S3 | kl_greedy | 0/5 | missing | missing | missing | missing | missing | missing | missing |
-| S3 | delta_greedy | 0/5 | missing | missing | missing | missing | missing | missing | missing |
+| S3 | kl_greedy | 1/5 | 18.42 | 16.78 | (see e2e_summary.json) | 4687 | 401.7 | 306 | 6.6 |
+| S3 | delta_greedy | 1/5 | 18.53 | 16.96 | (see e2e_summary.json) | 4687 | 401.7 | 306 | 6.6 |
 
 ## Smoke gate: merges per site (3 rounds, kappa-greedy, seed 1; not part of Table XIII)
 
