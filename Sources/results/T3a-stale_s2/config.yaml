@@ -1,0 +1,87 @@
+ablation_mode: full_e_hsfp
+aggregation_mode: average
+client_global_sync: true
+client_objective: supervised
+client_objective_weight: 1.0
+client_split_depth: 4
+client_sync: true
+cloud_head: linear
+cloud_samples_per_class: 200
+cold_start_probability: 0.15
+dataset: cifar100
+dataset_root: data/cifar/
+dropout_mode: client_prototype
+edge_extract_samples_per_class: 500
+edge_residual: true
+ehsfp_overrides:
+  dropout_mode: both
+  lambda_prc: 0.1
+  max_prototype_age: 20
+  memory_replay_ratio: 0.3
+  memory_size: 500
+  memory_top_k: 5
+  prc_num_samples: 16
+  prototype_dropout_rate: 0.2
+  use_serverless_simulation: false
+epochs: 200
+frac: 0.1
+function_timeout_probability: 0.05
+generator_hidden_dim: 64
+generator_scale: 0.1
+gpu: 0
+gpu_data: 1
+iid: true
+input_size: 32
+is_gpu: true
+lambda_dropout: 0.1
+lambda_prc: 0.1
+latency_mean: 0.5
+latency_std: 0.2
+local_bs: 16
+lr: 0.0001
+max_episode_duration: 30.0
+max_prototype_age: 20
+memory_mode: statistics
+memory_replay_ratio: 0.3
+memory_size: 500
+memory_top_k: 5
+mid_server:
+- 10
+model: resnet50
+momentum: 0.9
+num_classes: 100
+num_users: 200
+num_workers: 2
+optimizer: adam
+oracle: 1
+output_dir: /home/jackson/Split-Federated-Merging-Learning/Sources/results/T3a-stale_s2/run
+prc_num_samples: 16
+print_every: 1
+prototype_dropout_rate: 0.2
+reliability_hidden_dim: 32
+reliability_lr: 0.001
+reliability_weight_decay: 0.0001
+resolved_config_hash: c4e775bbef6c43b95f96bba59a8bcc95037a7b85fc08c2c3cbdb8aa3a2ea1efb
+revision_out: /home/jackson/Split-Federated-Merging-Learning/Sources/results/T3a-stale_s2
+seed: 2
+ssl_epochs_client: 10
+ssl_epochs_edge: 10
+staleness_tau: 10
+stop_after_round: 60
+strategy: hier_fedavg
+supcon_temperature: 0.5
+syn_epochs_cloud: 10
+syn_samples_per_class: 50
+synthesis: shared_cov
+t1: 5
+t2: 10
+use_dropout_consistency: false
+use_episodic_memory: false
+use_lr_schedule: true
+use_prc_loss: false
+use_prototype_dropout: false
+use_residual_generator: false
+use_serverless_simulation: false
+verbose: false
+warmup_epochs: 5
+weight_decay: 0.0001
